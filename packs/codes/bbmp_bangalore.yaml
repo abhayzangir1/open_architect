@@ -1,0 +1,35 @@
+code_id: BBMP_BANGALORE_2020
+name: "BBMP Building Bye-Laws (Bengaluru)"
+jurisdiction: "Bengaluru, Karnataka, India"
+extends: NBC_INDIA_2016
+habitable_room:
+  min_area_sqm: 9.5
+  min_width_mm: 2400
+  min_clear_height_mm: 2750
+kitchen:
+  min_area_sqm: 5.0
+  min_width_mm: 1800
+bathroom:
+  min_area_sqm: 1.8
+  min_width_mm: 1200
+corridor:
+  min_width_mm: 1000
+staircase:
+  min_width_mm: 1000
+  max_riser_mm: 190
+  min_tread_mm: 250
+egress:
+  max_travel_distance_m: 22.5
+  min_main_door_width_mm: 1000
+  min_habitable_door_width_mm: 900
+  min_bath_door_width_mm: 750
+ventilation:
+  min_window_to_floor_ratio: 0.12
+  glazing_u_max_w_m2k: 3.0
+  shgc_max: 0.30
+setbacks_mm:
+  front_min: 3000
+  rear_min: 2000
+  side_min: 1500
+  max_far_residential: 2.25
+  max_ground_coverage: 0.65

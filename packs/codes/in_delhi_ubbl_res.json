@@ -1,0 +1,84 @@
+{
+  "pack_id": "in_delhi_ubbl_res",
+  "name": "Delhi UBBL 2016 / MPD Residential (Low-Rise Reference)",
+  "country": "IN",
+  "jurisdiction": "Delhi (UBBL 2016 / MPD-2021 Plotted Reference)",
+  "effective_date": "2026-01-01",
+  "schema_version": "1.0.0",
+  "default_unit_system": "metric",
+  "max_height_m": 15.0,
+  "max_floors_label": "G+2 / Stilt+3 (15m without stilt / 17.5m w/ stilt guard)",
+  "vastu_supported": true,
+  "advisory_note": "Reference parameters modeled on Delhi UBBL 2016 plotted residential tables and NBC 2016 Part 3. Stilt parking height exemptions and specific DDA/MCD colony relaxations require municipal confirmation.",
+  "plot_tiers": [
+    {
+      "max_plot_area_sqm": 50,
+      "max_ground_coverage_pct": 90.0,
+      "base_far": 3.5,
+      "setbacks_m": {"front": 0.0, "rear": 0.0, "left": 0.0, "right": 0.0, "secondary_road": 0.0}
+    },
+    {
+      "max_plot_area_sqm": 100,
+      "max_ground_coverage_pct": 90.0,
+      "base_far": 3.5,
+      "setbacks_m": {"front": 0.0, "rear": 0.0, "left": 0.0, "right": 0.0, "secondary_road": 0.0}
+    },
+    {
+      "max_plot_area_sqm": 250,
+      "max_ground_coverage_pct": 75.0,
+      "base_far": 3.0,
+      "setbacks_m": {"front": 3.0, "rear": 0.0, "left": 0.0, "right": 0.0, "secondary_road": 1.5}
+    },
+    {
+      "max_plot_area_sqm": 500,
+      "max_ground_coverage_pct": 75.0,
+      "base_far": 2.25,
+      "setbacks_m": {"front": 3.0, "rear": 3.0, "left": 0.0, "right": 0.0, "secondary_road": 2.0}
+    },
+    {
+      "max_plot_area_sqm": 750,
+      "max_ground_coverage_pct": 50.0,
+      "base_far": 2.0,
+      "setbacks_m": {"front": 3.0, "rear": 3.0, "left": 3.0, "right": 0.0, "secondary_road": 3.0}
+    },
+    {
+      "max_plot_area_sqm": 4000,
+      "max_ground_coverage_pct": 40.0,
+      "base_far": 1.2,
+      "setbacks_m": {"front": 6.0, "rear": 3.0, "left": 3.0, "right": 3.0, "secondary_road": 3.0}
+    }
+  ],
+  "road_width_far_caps": [
+    {"max_road_width_m": 999.0, "max_far": 3.5}
+  ],
+  "room_minimums": {
+    "living": {"min_area_sqm": 9.5, "min_width_m": 2.4, "requires_exterior_light": true},
+    "dining": {"min_area_sqm": 7.5, "min_width_m": 2.1, "requires_exterior_light": false},
+    "master_bedroom": {"min_area_sqm": 9.5, "min_width_m": 2.4, "requires_exterior_light": true},
+    "bedroom": {"min_area_sqm": 7.5, "min_width_m": 2.1, "requires_exterior_light": true},
+    "study": {"min_area_sqm": 6.5, "min_width_m": 2.1, "requires_exterior_light": true},
+    "kitchen": {"min_area_sqm": 5.0, "min_width_m": 1.8, "requires_exterior_light": true},
+    "bathroom": {"min_area_sqm": 2.8, "min_width_m": 1.2, "requires_exterior_light": false},
+    "wc": {"min_area_sqm": 1.1, "min_width_m": 0.9, "requires_exterior_light": false},
+    "pooja": {"min_area_sqm": 1.5, "min_width_m": 1.1, "requires_exterior_light": false},
+    "utility": {"min_area_sqm": 2.5, "min_width_m": 1.2, "requires_exterior_light": false},
+    "foyer": {"min_area_sqm": 2.5, "min_width_m": 1.4, "requires_exterior_light": false},
+    "corridor": {"min_area_sqm": 2.0, "min_width_m": 1.05, "requires_exterior_light": false},
+    "staircase": {"min_area_sqm": 5.0, "min_width_m": 2.0, "requires_exterior_light": false},
+    "parking": {"min_area_sqm": 12.5, "min_width_m": 2.5, "requires_exterior_light": false},
+    "balcony": {"min_area_sqm": 2.4, "min_width_m": 1.2, "requires_exterior_light": true}
+  },
+  "nbc_rules": {
+    "habitable_min_ceiling_m": 2.75,
+    "bath_min_ceiling_m": 2.4,
+    "min_openable_window_ratio_pct": 10.0,
+    "ots_shaft_min_area_sqm": 1.5,
+    "ots_shaft_min_side_m": 1.0,
+    "stair_min_flight_width_m": 1.0,
+    "stair_max_riser_mm": 190,
+    "stair_min_tread_mm": 250,
+    "stair_min_headroom_m": 2.1,
+    "min_rcc_column_mm": 300,
+    "toilet_slab_drop_mm": 250
+  }
+}

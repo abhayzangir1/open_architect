@@ -1,0 +1,39 @@
+code_id: NBC_INDIA_2016
+name: "National Building Code of India 2016 (Part 3 & Part 4)"
+jurisdiction: "India (National)"
+habitable_room:
+  min_area_sqm: 9.5
+  min_width_mm: 2400
+  min_clear_height_mm: 2750
+kitchen:
+  min_area_sqm: 5.0
+  min_width_mm: 1800
+  min_clear_height_mm: 2750
+bathroom:
+  min_area_sqm: 1.8
+  min_width_mm: 1200
+  min_clear_height_mm: 2100
+corridor:
+  min_width_mm: 1000
+staircase:
+  min_width_mm: 1000
+  max_riser_mm: 190
+  min_tread_mm: 250
+  min_headroom_mm: 2200
+egress:
+  max_travel_distance_m: 22.5
+  min_main_door_width_mm: 900
+  min_habitable_door_width_mm: 900
+  min_bath_door_width_mm: 750
+ventilation:
+  min_window_to_floor_ratio: 0.10
+  min_openable_ratio: 0.05
+  glazing_u_max_w_m2k: 3.3
+  shgc_max: 0.35
+setbacks_mm:
+  front_min: 3000
+  rear_min: 2000
+  side_min: 1500
+fire:
+  sprinkler_threshold_height_m: 15.0
+  min_corridor_width_public_mm: 1500

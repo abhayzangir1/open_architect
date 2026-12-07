@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/aec_sidecar": "aec_sidecar"
+    }
+  }
+}

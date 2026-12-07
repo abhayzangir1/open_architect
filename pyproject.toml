@@ -1,0 +1,89 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "open_architect"
+version = "0.1.0"
+description = "Open Architect — Unified AI Architectural, OpenBIM, Physics & MCP Platform"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+  "pydantic>=2.10,<3.0",
+  "numpy>=2.2",
+  "scipy>=1.14",
+  "shapely>=2.2",
+  "manifold3d>=3.5",
+  "ortools>=9.15",
+  "ezdxf>=1.3",
+  "trimesh>=5.0",
+  "rtree>=1.4",
+  "mapbox-earcut>=1.0",
+  "rustworkx>=0.18",
+  "tifffile>=2025.0",
+  "imagecodecs>=2025.0",
+  "pyproj>=3.7",
+  "laspy>=2.5",
+  "apsw-sqlite3mc>=3.50",
+  "zstandard>=0.23",
+  "defusedxml>=0.7.1",
+  "lxml>=5.3",
+  "pypdfium2>=5.0",
+  "pypdf>=6.0",
+  "reportlab>=4.2",
+  "pillow>=11.0",
+  "pyyaml>=6.0",
+  "cryptography>=44.0",
+  "keyring>=25.0",
+  "httpx>=0.28",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3",
+  "pytest-asyncio>=0.25",
+  "ruff>=0.9",
+  "mypy>=1.14",
+  "pefile>=2024.8",
+  "pip-licenses>=5.0",
+]
+build = [
+  "pyinstaller>=6.10",
+]
+
+[project.scripts]
+aec = "aec_cli.main:app"
+aec-mcp = "aec_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = [
+  "packages/aec_core/src/aec_core",
+  "packages/aec_verifiers/src/aec_verifiers",
+  "packages/aec_geometry_worker/src/aec_geometry_worker",
+  "packages/aec_harness/src/aec_harness",
+  "packages/aec_mcp/src/aec_mcp",
+  "packages/aec_cli/src/aec_cli",
+  "packages/aec_tier2/src/aec_tier2",
+  "packages/aec_rlvr/src/aec_rlvr",
+  "packages/aec_agents/src/aec_agents",
+  "packages/aec_ingest/src/aec_ingest",
+]
+
+[tool.pytest.ini_options]
+pythonpath = [
+  "packages/aec_core/src",
+  "packages/aec_verifiers/src",
+  "packages/aec_geometry_worker/src",
+  "packages/aec_harness/src",
+  "packages/aec_mcp/src",
+  "packages/aec_cli/src",
+  "packages/aec_tier2/src",
+  "packages/aec_rlvr/src",
+  "packages/aec_agents/src",
+  "packages/aec_ingest/src",
+]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

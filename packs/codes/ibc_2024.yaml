@@ -1,0 +1,36 @@
+code_id: IBC_2024
+name: "International Building Code (2024)"
+jurisdiction: "USA (Commercial / Multi-Family)"
+habitable_room:
+  min_area_sqm: 6.5
+  min_width_mm: 2134
+  min_clear_height_mm: 2286
+kitchen:
+  min_area_sqm: 4.6
+  min_width_mm: 1524
+bathroom:
+  min_area_sqm: 2.2
+  min_width_mm: 1500
+corridor:
+  min_width_mm: 1118
+staircase:
+  min_width_mm: 1118
+  max_riser_mm: 178
+  min_tread_mm: 279
+  min_headroom_mm: 2032
+egress:
+  max_travel_distance_m: 60.0
+  min_main_door_width_mm: 914
+  min_habitable_door_width_mm: 813
+  min_bath_door_width_mm: 813
+ventilation:
+  min_window_to_floor_ratio: 0.08
+  glazing_u_max_w_m2k: 1.8
+  shgc_max: 0.35
+setbacks_mm:
+  front_min: 4500
+  rear_min: 3000
+  side_min: 2000
+fire:
+  sprinkler_threshold_height_m: 12.0
+  min_corridor_width_public_mm: 1524

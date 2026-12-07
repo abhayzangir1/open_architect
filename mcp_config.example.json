@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "agentic-aec-studio": {
+      "command": "d:/Automate_Architect/agentic_aec_studio/.venv/Scripts/aec.exe",
+      "args": [
+        "serve",
+        "--transport",
+        "stdio",
+        "--workspace",
+        "d:/Automate_Architect/agentic_aec_studio/studio_workspace"
+      ],
+      "env": {
+        "AEC_STUDIO_WORKSPACE": "d:/Automate_Architect/agentic_aec_studio/studio_workspace"
+      }
+    }
+  }
+}

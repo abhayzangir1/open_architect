@@ -1,0 +1,33 @@
+code_id: IRC_2024
+name: "International Residential Code (2024)"
+jurisdiction: "USA (1- & 2-Family Dwellings)"
+habitable_room:
+  min_area_sqm: 6.5
+  min_width_mm: 2134
+  min_clear_height_mm: 2134
+kitchen:
+  min_area_sqm: 4.6
+  min_width_mm: 1524
+bathroom:
+  min_area_sqm: 1.8
+  min_width_mm: 1100
+corridor:
+  min_width_mm: 914
+staircase:
+  min_width_mm: 914
+  max_riser_mm: 196
+  min_tread_mm: 254
+  min_headroom_mm: 2032
+egress:
+  max_travel_distance_m: 30.0
+  min_main_door_width_mm: 914
+  min_habitable_door_width_mm: 813
+  min_bath_door_width_mm: 711
+ventilation:
+  min_window_to_floor_ratio: 0.08
+  glazing_u_max_w_m2k: 1.9
+  shgc_max: 0.40
+setbacks_mm:
+  front_min: 4500
+  rear_min: 3000
+  side_min: 1500

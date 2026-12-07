@@ -1,0 +1,40 @@
+{
+  "schema_version": "1.0.0",
+  "effective_date": "2026-01-01",
+  "scope_guard": {
+    "strict_min_buildable_width_m": 6.0,
+    "max_strict_units_per_floor": 1,
+    "downgrade_reason_template": "Strict Vastu automatically switches to Advisory Scorecard when plot buildable width < 6.0m or multi-unit/code constraints cause mathematical infeasibility."
+  },
+  "room_zone_weights": {
+    "pooja": {"NE": 12, "N": 8, "E": 8, "NW": 2, "SE": -4, "W": -4, "S": -8, "SW": -12, "CENTER": 2},
+    "kitchen": {"SE": 12, "NW": 7, "E": 3, "S": 1, "W": -2, "N": -6, "SW": -10, "NE": -12, "CENTER": -12},
+    "master_bedroom": {"SW": 12, "S": 8, "W": 7, "NW": 2, "N": 0, "E": -2, "SE": -6, "NE": -12, "CENTER": -6},
+    "bedroom": {"W": 8, "NW": 8, "S": 7, "SW": 5, "E": 4, "N": 3, "SE": 0, "NE": -6, "CENTER": -6},
+    "study": {"N": 9, "NE": 9, "E": 8, "W": 6, "NW": 4, "S": 0, "SE": -2, "SW": -4, "CENTER": -2},
+    "living": {"NE": 10, "N": 9, "E": 9, "NW": 5, "CENTER": 4, "W": 2, "S": 0, "SE": -2, "SW": -4},
+    "dining": {"W": 9, "E": 8, "NW": 6, "N": 5, "SE": 4, "S": 2, "NE": -2, "SW": -4, "CENTER": 0},
+    "foyer": {"N": 9, "NE": 10, "E": 9, "W": 5, "NW": 4, "S": 2, "SE": -4, "SW": -8, "CENTER": -4},
+    "bathroom": {"NW": 9, "W": 7, "S": 4, "SE": 1, "E": -2, "N": -4, "SW": -8, "NE": -15, "CENTER": -18},
+    "wc": {"NW": 9, "W": 7, "S": 4, "SE": 1, "E": -2, "N": -4, "SW": -8, "NE": -15, "CENTER": -18},
+    "utility": {"NW": 8, "W": 6, "SE": 4, "S": 3, "NE": -8, "SW": -4, "CENTER": -10},
+    "staircase": {"SW": 10, "S": 8, "W": 8, "NW": 3, "SE": 2, "N": -4, "E": -4, "NE": -14, "CENTER": -15},
+    "parking": {"NW": 9, "SE": 6, "N": 5, "E": 4, "W": 2, "S": 0, "NE": -8, "SW": -8, "CENTER": -12},
+    "corridor": {"CENTER": 4, "N": 3, "E": 3, "W": 2, "S": 2, "NW": 2, "SE": 2, "NE": 0, "SW": 0},
+    "ots": {"CENTER": 10, "NE": 8, "N": 6, "E": 6, "NW": 2, "W": 2, "SE": 0, "S": 0, "SW": -4}
+  },
+  "entrance_32_padas": {
+    "N": ["N1_Avoid", "N2_Avoid", "N3_Auspicious", "N4_Auspicious", "N5_Auspicious", "N6_Neutral", "N7_Neutral", "N8_Auspicious"],
+    "E": ["E1_Neutral", "E2_Neutral", "E3_Auspicious", "E4_Auspicious", "E5_Neutral", "E6_Avoid", "E7_Avoid", "E8_Avoid"],
+    "S": ["S1_Avoid", "S2_Avoid", "S3_Auspicious", "S4_Auspicious", "S5_Neutral", "S6_Avoid", "S7_Avoid", "S8_Avoid"],
+    "W": ["W1_Avoid", "W2_Avoid", "W3_Auspicious", "W4_Auspicious", "W5_Auspicious", "W6_Avoid", "W7_Avoid", "W8_Avoid"]
+  },
+  "utilities_and_is2470": {
+    "ugt_preferred_zone": "NE",
+    "septic_preferred_zone": "NW",
+    "oht_preferred_zone": "SW",
+    "is_2470_min_septic_to_foundation_m": 1.8,
+    "is_2470_min_septic_to_boundary_m": 5.5,
+    "is_2470_min_septic_to_ugt_m": 7.5
+  }
+}

@@ -1,0 +1,60 @@
+{
+  "pack_id": "us_irc_res",
+  "name": "US IRC Single-Family Residential (Reference Pack)",
+  "country": "US",
+  "jurisdiction": "International Residential Code (IRC R-3 Single Family)",
+  "effective_date": "2026-01-01",
+  "schema_version": "1.0.0",
+  "default_unit_system": "imperial",
+  "max_height_m": 10.67,
+  "max_floors_label": "1–2.5 Stories (<=35 ft typical R-1)",
+  "vastu_supported": true,
+  "advisory_note": "Technical room/stair/egress minimums based on IRC R304/R310/R311; setbacks are illustrative R-1 defaults that must be replaced with local city zoning ordinances.",
+  "plot_tiers": [
+    {
+      "max_plot_area_sqm": 400,
+      "max_ground_coverage_pct": 50.0,
+      "base_far": 0.8,
+      "setbacks_m": {"front": 4.5, "rear": 4.5, "left": 1.5, "right": 1.5, "secondary_road": 3.0}
+    },
+    {
+      "max_plot_area_sqm": 5000,
+      "max_ground_coverage_pct": 40.0,
+      "base_far": 0.65,
+      "setbacks_m": {"front": 6.1, "rear": 6.1, "left": 1.52, "right": 1.52, "secondary_road": 3.0}
+    }
+  ],
+  "road_width_far_caps": [
+    {"max_road_width_m": 999.0, "max_far": 0.8}
+  ],
+  "room_minimums": {
+    "living": {"min_area_sqm": 11.15, "min_width_m": 3.05, "requires_exterior_light": true},
+    "dining": {"min_area_sqm": 7.5, "min_width_m": 2.4, "requires_exterior_light": false},
+    "master_bedroom": {"min_area_sqm": 11.15, "min_width_m": 2.75, "requires_exterior_light": true},
+    "bedroom": {"min_area_sqm": 6.5, "min_width_m": 2.13, "requires_exterior_light": true},
+    "study": {"min_area_sqm": 6.5, "min_width_m": 2.13, "requires_exterior_light": true},
+    "kitchen": {"min_area_sqm": 5.5, "min_width_m": 2.0, "requires_exterior_light": false},
+    "bathroom": {"min_area_sqm": 3.0, "min_width_m": 1.5, "requires_exterior_light": false},
+    "wc": {"min_area_sqm": 1.5, "min_width_m": 0.91, "requires_exterior_light": false},
+    "pooja": {"min_area_sqm": 1.5, "min_width_m": 1.1, "requires_exterior_light": false},
+    "utility": {"min_area_sqm": 2.8, "min_width_m": 1.4, "requires_exterior_light": false},
+    "foyer": {"min_area_sqm": 2.5, "min_width_m": 1.5, "requires_exterior_light": false},
+    "corridor": {"min_area_sqm": 2.0, "min_width_m": 0.91, "requires_exterior_light": false},
+    "staircase": {"min_area_sqm": 4.8, "min_width_m": 1.9, "requires_exterior_light": false},
+    "parking": {"min_area_sqm": 18.0, "min_width_m": 3.05, "requires_exterior_light": false},
+    "balcony": {"min_area_sqm": 2.4, "min_width_m": 1.2, "requires_exterior_light": true}
+  },
+  "nbc_rules": {
+    "habitable_min_ceiling_m": 2.13,
+    "bath_min_ceiling_m": 2.03,
+    "min_openable_window_ratio_pct": 8.0,
+    "ots_shaft_min_area_sqm": 1.2,
+    "ots_shaft_min_side_m": 0.9,
+    "stair_min_flight_width_m": 0.914,
+    "stair_max_riser_mm": 196,
+    "stair_min_tread_mm": 254,
+    "stair_min_headroom_m": 2.03,
+    "min_rcc_column_mm": 250,
+    "toilet_slab_drop_mm": 0
+  }
+}

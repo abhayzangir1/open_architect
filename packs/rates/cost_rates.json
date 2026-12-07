@@ -1,0 +1,108 @@
+{
+  "schema_version": "1.0.0",
+  "effective_date": "2026-Q4",
+  "currency_packs": {
+    "INR": {
+      "symbol": "₹",
+      "city_indices": {
+        "bengaluru": 1.08,
+        "delhi_ncr": 1.05,
+        "mumbai": 1.22,
+        "chennai": 1.02,
+        "hyderabad": 1.0,
+        "pune": 1.04,
+        "tier2_baseline": 0.92
+      },
+      "city_catalog": [
+        {"key": "bengaluru", "name": "Bengaluru", "climate_zone": "temperate"},
+        {"key": "delhi_ncr", "name": "Delhi NCR", "climate_zone": "composite"},
+        {"key": "mumbai", "name": "Mumbai MMR", "climate_zone": "tropical_humid"},
+        {"key": "chennai", "name": "Chennai", "climate_zone": "tropical_humid"},
+        {"key": "hyderabad", "name": "Hyderabad", "climate_zone": "hot_dry"},
+        {"key": "pune", "name": "Pune", "climate_zone": "temperate"},
+        {"key": "tier2_baseline", "name": "India Tier-2 City", "climate_zone": "composite"}
+      ],
+      "finish_tiers": {
+        "economy": {"label": "Economy Spec", "rom_min_per_sqft": 1650, "rom_max_per_sqft": 2050, "flooring_rate_sqm": 950, "paint_rate_sqm": 220, "joinery_door_each": 14000, "joinery_window_sqm": 4200, "mep_pct": 0.12},
+        "standard": {"label": "Standard Spec", "rom_min_per_sqft": 2150, "rom_max_per_sqft": 2850, "flooring_rate_sqm": 1650, "paint_rate_sqm": 320, "joinery_door_each": 22000, "joinery_window_sqm": 6800, "mep_pct": 0.14},
+        "luxury": {"label": "Luxury Spec", "rom_min_per_sqft": 3100, "rom_max_per_sqft": 4800, "flooring_rate_sqm": 3200, "paint_rate_sqm": 520, "joinery_door_each": 38000, "joinery_window_sqm": 11500, "mep_pct": 0.16}
+      },
+      "unit_rates": {
+        "concrete_rcc_cum": 7200,
+        "rebar_steel_kg": 78,
+        "formwork_shuttering_sqm": 580,
+        "masonry_230mm_sqm": 1480,
+        "masonry_115mm_sqm": 920,
+        "plaster_internal_external_sqm": 360,
+        "waterproofing_bath_terrace_sqm": 780,
+        "rebar_thumb_kg_per_sqft": 4.0,
+        "concrete_thumb_cum_per_sqft": 0.048,
+        "formwork_ratio_to_bua": 2.35
+      },
+      "overheads": {
+        "wastage_material_pct": 0.05,
+        "contractor_profit_overhead_pct": 0.15,
+        "gst_works_contract_pct": 0.18,
+        "contingency_pct": 0.10
+      },
+      "soil_multipliers": {
+        "normal": {"label": "Normal Red/Alluvial Soil (SBC >= 150 kN/m2)", "substructure_adder_pct": 0.0},
+        "black_cotton": {"label": "Expansive / Black Cotton Soil (Piles/Raft Risk)", "substructure_adder_pct": 0.14},
+        "rocky": {"label": "Hard Rock Excavation", "substructure_adder_pct": 0.06},
+        "unknown": {"label": "Unverified Soil (Excluded Site Variable)", "substructure_adder_pct": 0.08}
+      }
+    },
+    "USD": {
+      "symbol": "$",
+      "city_indices": {
+        "us_national_avg": 1.0,
+        "us_high_cost": 1.32,
+        "us_moderate": 0.88,
+        "us_hot_dry": 0.96,
+        "us_cold_north": 1.12
+      },
+      "city_catalog": [
+        {"key": "us_national_avg", "name": "US National Average", "climate_zone": "composite"},
+        {"key": "us_high_cost", "name": "US Coastal / Pacific NW", "climate_zone": "temperate"},
+        {"key": "us_moderate", "name": "US Sunbelt / Southeast", "climate_zone": "tropical_humid"},
+        {"key": "us_hot_dry", "name": "US Southwest / Phoenix", "climate_zone": "hot_dry"},
+        {"key": "us_cold_north", "name": "US Midwest / Cold North", "climate_zone": "cold_temperate"}
+      ],
+      "finish_tiers": {
+        "economy": {"label": "Builder Grade", "rom_min_per_sqft": 155, "rom_max_per_sqft": 205, "flooring_rate_sqm": 85, "paint_rate_sqm": 28, "joinery_door_each": 650, "joinery_window_sqm": 520, "mep_pct": 0.15},
+        "standard": {"label": "Custom Mid-Grade", "rom_min_per_sqft": 220, "rom_max_per_sqft": 310, "flooring_rate_sqm": 145, "paint_rate_sqm": 42, "joinery_door_each": 1100, "joinery_window_sqm": 780, "mep_pct": 0.17},
+        "luxury": {"label": "Architectural Custom", "rom_min_per_sqft": 340, "rom_max_per_sqft": 540, "flooring_rate_sqm": 280, "paint_rate_sqm": 68, "joinery_door_each": 2100, "joinery_window_sqm": 1350, "mep_pct": 0.20}
+      },
+      "unit_rates": {
+        "concrete_rcc_cum": 210,
+        "rebar_steel_kg": 2.4,
+        "formwork_shuttering_sqm": 68,
+        "masonry_230mm_sqm": 140,
+        "masonry_115mm_sqm": 95,
+        "plaster_internal_external_sqm": 42,
+        "waterproofing_bath_terrace_sqm": 65,
+        "rebar_thumb_kg_per_sqft": 3.5,
+        "concrete_thumb_cum_per_sqft": 0.045,
+        "formwork_ratio_to_bua": 2.1
+      },
+      "overheads": {
+        "wastage_material_pct": 0.05,
+        "contractor_profit_overhead_pct": 0.15,
+        "gst_works_contract_pct": 0.08,
+        "contingency_pct": 0.12
+      },
+      "soil_multipliers": {
+        "normal": {"label": "Standard Bearing Soil", "substructure_adder_pct": 0.0},
+        "black_cotton": {"label": "Expansive / High Water Table", "substructure_adder_pct": 0.14},
+        "rocky": {"label": "Bedrock Excavation", "substructure_adder_pct": 0.07},
+        "unknown": {"label": "Unverified Soil (Excluded Site Variable)", "substructure_adder_pct": 0.08}
+      }
+    }
+  },
+  "explicit_exclusions": [
+    "Geotechnical soil testing & deep pile/raft foundation engineering beyond normal pad footings",
+    "Municipal permit/sanction fees, development charges, utility connection deposits, and transformer/STP",
+    "Compound boundary walls, external landscaping, driveway paving, borewell, and rainwater harvesting pit",
+    "Loose furniture, appliances, modular kitchen hardware, and interior decor beyond fixed architectural shell"
+  ]
+}
