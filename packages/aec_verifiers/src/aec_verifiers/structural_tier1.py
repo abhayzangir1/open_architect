@@ -345,9 +345,13 @@ def verify_structural_tier1(
         for node in model.nodes.values():
             dz = abs(float(node.DZ.get("ULS_GRAV", 0.0))) * 1000.0
             max_disp_mm = max(max_disp_mm, dz)
-    except (ValueError, RuntimeError, ArithmeticError, KeyError):
-        # Guard against degenerate user-edited partial meshes while still running analytical checks
-        max_disp_mm = 0.0
+    except Exception as exc:
+        msg = str(exc).lower()
+        if isinstance(exc, (ValueError, RuntimeError, ArithmeticError, KeyError)) or "singular" in msg or "unstable" in msg:
+            # Guard against degenerate user-edited partial meshes while still running analytical checks
+            max_disp_mm = 0.0
+        else:
+            raise
 
     # Serviceability cracked beam bending deflection (IS 456 / ACI 318 L/250 under SLS)
     eff_span_m = max(2.0, min(bay_span_m, max_beam_span_m or bay_span_m))

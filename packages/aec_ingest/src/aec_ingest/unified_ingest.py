@@ -6,7 +6,6 @@ import contextlib
 import ctypes
 import inspect
 import io
-import itertools
 import math
 import re
 from collections.abc import Callable
@@ -28,6 +27,7 @@ from aec_core.ir.architectural_enricher import THEME_PRESETS, populate_interiors
 from aec_core.ir.arrangement_dcel import compile_arrangement_level
 from aec_core.ir.schema import (
     ArchitecturalTheme,
+    ColumnNode,
     DCELVertex,
     LevelBand,
     OpeningHost,
@@ -43,9 +43,9 @@ from aec_core.security.import_quarantine import (
     safe_read_zip_entries,
     sanitize_untrusted_label,
 )
-from PIL import Image
-from shapely.geometry import LineString, MultiPolygon, Point, Polygon
-from shapely.ops import polygonize, unary_union
+from PIL import Image, ImageDraw
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
+from shapely.ops import polygonize, snap, unary_union
 
 from aec_ingest.dxf_ingest import ingest_generic_dxf_to_bim
 
@@ -65,10 +65,12 @@ class IngestOutcome:
 
 
 VISION_FLOORPLAN_PROMPT = """Analyze this architectural floorplan, exterior building photo, interior design image, or hand sketch.
-Reverse-engineer ALL rooms/zones or massing bays accurately in normalized [0..1] coordinates and estimate scale + style.
+Reverse-engineer ALL rooms/zones (including bedrooms, living rooms, kitchens, bathrooms/toilets, balconies, passages/corridors, and staircases) or massing bays accurately in normalized [0..1] coordinates and estimate scale, floor level, compass orientation & style.
 Return ONLY valid JSON:
 {
   "input_type": "floorplan_2d|exterior_photo|interior_photo|sketch",
+  "floor_label": "ground_floor|first_floor|second_floor|third_floor|typical",
+  "compass_north_direction": "up|right|down|left|unknown",
   "width_m": 14.0,
   "depth_m": 12.0,
   "num_floors": 1,
@@ -245,6 +247,468 @@ def _trace_mask_polygon(
     if len(cleaned) >= 2 and cleaned[0] == cleaned[-1]:
         cleaned.pop()
     return cleaned if len(cleaned) >= 3 else []
+
+
+def _infer_single_sheet_target_floor(filename: str, text: str = "") -> int:
+    """Detect whether a single floorplan sheet represents an upper storey (1st/2nd/3rd floor)."""
+    blob = f"{filename} {text[:1200]}".lower().replace("_", " ").replace("-", " ")
+    if re.search(r"\b(?:third|3rd)\s*floor\b", blob):
+        return 3
+    if re.search(r"\b(?:second|2nd)\s*floor\b", blob):
+        return 2
+    if re.search(r"\b(?:first|1st)\s*floor\b", blob) and "ground" not in blob:
+        return 1
+    return 0
+
+
+def _compass_dir_to_north_deg(direction: str) -> float:
+    d = (direction or "").strip().lower()
+    return {"up": 0.0, "north": 0.0, "right": 90.0, "east": 90.0, "down": 180.0, "south": 180.0, "left": 270.0, "west": 270.0}.get(d, 0.0)
+
+
+def _detect_pdf_compass_north_deg(raw_texts: list[tuple[float, float, str]]) -> tuple[float, bool]:
+    """Detect CAD compass rose cardinal labels N/S/E/W and compute SiteSpec north_angle_deg."""
+    compass_pts: dict[str, list[tuple[float, float]]] = {}
+    for tx, ty, tstr in raw_texts:
+        tok = tstr.strip().upper()
+        if tok in {"N", "S", "E", "W"}:
+            compass_pts.setdefault(tok, []).append((tx, ty))
+    if "N" not in compass_pts or "S" not in compass_pts:
+        return 0.0, False
+    best_pair = min(
+        ((n_pt, s_pt) for n_pt in compass_pts["N"] for s_pt in compass_pts["S"]),
+        key=lambda pr: math.hypot(pr[0][0] - pr[1][0], pr[0][1] - pr[1][1]),
+    )
+    d_ns = math.hypot(best_pair[0][0] - best_pair[1][0], best_pair[0][1] - best_pair[1][1])
+    if not (12.0 <= d_ns <= 160.0):
+        return 0.0, False
+    nx = best_pair[0][0] - best_pair[1][0]
+    ny = best_pair[0][1] - best_pair[1][1]
+    return round((90.0 - math.degrees(math.atan2(ny, nx))) % 360.0, 1), True
+
+
+def _cluster_coords_1d(vals: list[float], tol: float = 280.0) -> list[int]:
+    if not vals:
+        return []
+    sv = sorted(vals)
+    clusters: list[list[float]] = [[sv[0]]]
+    for v in sv[1:]:
+        if v - clusters[-1][-1] <= tol:
+            clusters[-1].append(v)
+        else:
+            clusters.append([v])
+    return [round(sum(c) / len(c) / 50.0) * 50 for c in clusters]
+
+
+def _snap_coord_1d(v: float, grid: list[int], tol: float = 280.0) -> int:
+    if not grid:
+        return round(v / 50.0) * 50
+    best = min(grid, key=lambda g: abs(g - v))
+    return best if abs(best - v) <= tol else round(v / 50.0) * 50
+
+
+def _mask_to_orthogonal_poly_mm(mask: np.ndarray, *, h_px: int, mm_per_px: float) -> Polygon | None:
+    """Convert a 2D pixel mask (top-down) to an orthogonal CAD Polygon in mm (Y-up)."""
+    ys, xs = np.where(mask)
+    if len(xs) < 25:
+        return None
+    y0, y1 = int(ys.min()), int(ys.max())
+    x0, x1 = int(xs.min()), int(xs.max())
+    bh = max(4, round(150.0 / max(1.0, mm_per_px)))
+    rects: list[Polygon] = []
+    for yb in range(y0, y1 + 1, bh):
+        ye = min(y1 + 1, yb + bh)
+        row_strip = mask[yb:ye, x0 : x1 + 1]
+        col_cov = np.mean(row_strip, axis=0) >= 0.45
+        col_cov = ndi.binary_closing(col_cov, structure=np.ones(5, dtype=bool))
+        padded_c = np.concatenate([[False], col_cov, [False]])
+        starts = np.where(padded_c[1:] & ~padded_c[:-1])[0]
+        ends = np.where(~padded_c[1:] & padded_c[:-1])[0]
+        cad_y0 = (h_px - ye) * mm_per_px
+        cad_y1 = (h_px - yb) * mm_per_px
+        for s, e in zip(starts, ends):
+            if e - s < 3:
+                continue
+            cad_x0 = (x0 + s) * mm_per_px
+            cad_x1 = (x0 + e) * mm_per_px
+            if cad_x1 - cad_x0 >= 250 and cad_y1 - cad_y0 >= 50:
+                rects.append(box(cad_x0, cad_y0, cad_x1, cad_y1))
+    if not rects:
+        return None
+    u = unary_union(rects).buffer(0)
+    if u.geom_type == "MultiPolygon":
+        u = max(u.geoms, key=lambda g: g.area)
+    if not isinstance(u, Polygon) or u.area < 400_000.0:
+        return None
+    u_clean = u.buffer(160.0, join_style=2).buffer(-160.0, join_style=2).simplify(80.0, preserve_topology=True)
+    if u_clean.geom_type == "MultiPolygon":
+        u_clean = max(u_clean.geoms, key=lambda g: g.area)
+    return u_clean if isinstance(u_clean, Polygon) and not u_clean.is_empty else u
+
+
+def _split_cc_ortho(
+    sub_mask: np.ndarray,
+    seeds_px: list[tuple[int, int]],
+    labels_info: list[tuple[str, float | None]],
+    start_rid: int,
+) -> tuple[np.ndarray, dict[int, tuple[str, float | None]], int]:
+    """Recursively split a multi-room component along H/V min-cut necks at partial wall stubs."""
+    out_mask = np.zeros(sub_mask.shape, dtype=np.int32)
+    meta: dict[int, tuple[str, float | None]] = {}
+    rid_counter = start_rid
+
+    def _rec(cur_mask: np.ndarray, grp: list[tuple[tuple[int, int], tuple[str, float | None]]]) -> None:
+        nonlocal rid_counter
+        if len(grp) == 1:
+            rid = rid_counter
+            rid_counter += 1
+            out_mask[cur_mask] = rid
+            meta[rid] = grp[0][1]
+            return
+        best_score = 10**12
+        best_split: tuple[str, int, list[Any], list[Any]] | None = None
+        by_x = sorted(grp, key=lambda g: g[0][0])
+        for k in range(1, len(by_x)):
+            x0_c, x1_c = by_x[k - 1][0][0], by_x[k][0][0]
+            if x1_c - x0_c < 8:
+                continue
+            lo = x0_c + max(3, int((x1_c - x0_c) * 0.15))
+            hi = x1_c - max(3, int((x1_c - x0_c) * 0.15))
+            for xc in range(lo, max(lo + 1, hi + 1), 2):
+                cut_w = int(np.sum(cur_mask[:, xc]))
+                if 0 < cut_w < best_score:
+                    best_score = cut_w
+                    best_split = ("V", xc, by_x[:k], by_x[k:])
+        by_y = sorted(grp, key=lambda g: g[0][1])
+        for k in range(1, len(by_y)):
+            y0_c, y1_c = by_y[k - 1][0][1], by_y[k][0][1]
+            if y1_c - y0_c < 8:
+                continue
+            lo = y0_c + max(3, int((y1_c - y0_c) * 0.15))
+            hi = y1_c - max(3, int((y1_c - y0_c) * 0.15))
+            for yc in range(lo, max(lo + 1, hi + 1), 2):
+                cut_w = int(np.sum(cur_mask[yc, :]))
+                if 0 < cut_w < best_score:
+                    best_score = cut_w
+                    best_split = ("H", yc, by_y[:k], by_y[k:])
+        if best_split is None:
+            rid = rid_counter
+            rid_counter += 1
+            out_mask[cur_mask] = rid
+            meta[rid] = grp[0][1]
+            return
+        axis, pos, g_a, g_b = best_split
+        m_a = cur_mask.copy()
+        m_b = cur_mask.copy()
+        if axis == "V":
+            m_a[:, pos:] = False
+            m_b[:, :pos] = False
+        else:
+            m_a[pos:, :] = False
+            m_b[:pos, :] = False
+        _rec(m_a, g_a)
+        _rec(m_b, g_b)
+
+    _rec(sub_mask, list(zip(seeds_px, labels_info)))
+    return out_mask, meta, rid_counter
+
+
+def _segment_and_vectorize_cad_grid(
+    *,
+    fused_walls: np.ndarray,
+    w_px: int,
+    h_px: int,
+    w_pg: float,
+    room_labels: list[tuple[float, float, str, float | None]],
+    stair_polys: list[Polygon],
+    pt_px_fn: Callable[[float, float], tuple[int, int]],
+    floor_index: int,
+    default_width_m: float,
+    auto_scale: bool,
+    raw_doors: list[tuple[float, float, float]] | None = None,
+    raw_wins: list[tuple[float, float, float]] | None = None,
+    raw_cols: list[tuple[float, float, float, float]] | None = None,
+    keep_unlabeled_pockets: bool = False,
+) -> dict[str, Any]:
+    """Segment closed CAD wall mask into zero-gap party-wall rooms, stairs, doors, windows & columns."""
+    labeled, n_cc = ndi.label(~fused_walls)
+    border_labels = (
+        set(np.unique(labeled[0, :]).tolist())
+        | set(np.unique(labeled[-1, :]).tolist())
+        | set(np.unique(labeled[:, 0]).tolist())
+        | set(np.unique(labeled[:, -1]).tolist())
+    )
+    border_labels.discard(0)
+
+    cc_labels: dict[int, list[tuple[float, float, str, float | None]]] = {}
+    for tx, ty, tstr, a_m2 in room_labels:
+        px, py = pt_px_fn(tx, ty)
+        cid = int(labeled[py, px])
+        if (cid <= 0 or cid in border_labels) and n_cc > 0:
+            # Scan immediate neighborhood in case a VLM label centroid grazed a partition line.
+            for r_off in (2, 5, 9):
+                sub = labeled[max(0, py - r_off) : min(h_px, py + r_off + 1), max(0, px - r_off) : min(w_px, px + r_off + 1)]
+                cands = [int(v) for v in np.unique(sub) if int(v) > 0 and int(v) not in border_labels]
+                if cands:
+                    cid = cands[0]
+                    break
+        if cid > 0 and cid not in border_labels:
+            cc_labels.setdefault(cid, []).append((tx, ty, tstr, a_m2))
+
+    stair_ccs: dict[int, int] = {}
+    min_stair_px = max(250, round((w_px * h_px) * 0.0008))
+    for s_idx, sp_p in enumerate(stair_polys):
+        gb = sp_p.bounds
+        p0 = pt_px_fn(gb[0], gb[3])
+        p1 = pt_px_fn(gb[2], gb[1])
+        x0_s, x1_s = min(p0[0], p1[0]), max(p0[0], p1[0]) + 1
+        y0_s, y1_s = min(p0[1], p1[1]), max(p0[1], p1[1]) + 1
+        sub = labeled[y0_s:y1_s, x0_s:x1_s]
+        vals, counts = np.unique(sub[sub > 0], return_counts=True)
+        for v, cnt in zip(vals, counts):
+            if int(v) not in border_labels and int(cnt) >= min_stair_px:
+                stair_ccs[int(v)] = s_idx + 1
+
+    final_seed_mask = np.zeros_like(labeled, dtype=np.int32)
+    room_meta: dict[int, tuple[str, float | None]] = {}
+    next_rid = 1
+
+    for cid, lbls in sorted(cc_labels.items()):
+        cc_mask = labeled == cid
+        if len(lbls) == 1:
+            final_seed_mask[cc_mask] = next_rid
+            room_meta[next_rid] = (lbls[0][2], lbls[0][3])
+            next_rid += 1
+        else:
+            ys_bb, xs_bb = np.where(cc_mask)
+            y0b, y1b = int(ys_bb.min()), int(ys_bb.max()) + 1
+            x0b, x1b = int(xs_bb.min()), int(xs_bb.max()) + 1
+            sub_out, sub_meta, next_rid = _split_cc_ortho(
+                cc_mask[y0b:y1b, x0b:x1b],
+                [(pt_px_fn(l[0], l[1])[0] - x0b, pt_px_fn(l[0], l[1])[1] - y0b) for l in lbls],
+                [(l[2], l[3]) for l in lbls],
+                next_rid,
+            )
+            final_seed_mask[y0b:y1b, x0b:x1b] = np.where(sub_out > 0, sub_out, final_seed_mask[y0b:y1b, x0b:x1b])
+            room_meta.update(sub_meta)
+
+    stair_id_map: dict[int, int] = {}
+    for cid, s_idx in stair_ccs.items():
+        if cid in cc_labels:
+            continue
+        if s_idx not in stair_id_map:
+            stair_id_map[s_idx] = next_rid
+            room_meta[next_rid] = (f"Staircase Core {s_idx}", None)
+            next_rid += 1
+        final_seed_mask[labeled == cid] = stair_id_map[s_idx]
+
+    # Merge split unlabeled sub-pockets (e.g. hatched balconies) inline with adjacent labeled balcony
+    for cid_u in range(1, n_cc + 1):
+        if cid_u in border_labels or cid_u in cc_labels or cid_u in stair_ccs:
+            continue
+        u_mask = labeled == cid_u
+        a_u = int(np.sum(u_mask))
+        if not (round(w_px * h_px * 0.0012) <= a_u <= round(w_px * h_px * 0.0065)):
+            continue
+        ys_u, _xs_u = np.where(u_mask)
+        cy_u = float(ys_u.mean())
+        dil = ndi.binary_dilation(u_mask, iterations=12)
+        nbrs = np.unique(final_seed_mask[dil & (final_seed_mask > 0)])
+        for nbr_id in nbrs:
+            rid_n = int(nbr_id)
+            if "balcon" in room_meta[rid_n][0].lower():
+                ys_n = np.where(final_seed_mask == rid_n)[0]
+                if len(ys_n) > 0 and abs(cy_u - float(ys_n.mean())) <= 20.0:
+                    final_seed_mask[u_mask] = rid_n
+                    break
+
+    # Fill unlabeled enclosed wall pockets connected across walls inside dense CAD PNG sheets (zero missing-room holes)
+    if keep_unlabeled_pockets and room_meta:
+        min_adj_unlab = max(1200, round(w_px * h_px * 0.0010))
+        wall_reach = max(14, round(w_px * 0.016))
+        for _pass in range(3):
+            added_any = False
+            cur_dil = ndi.binary_dilation(final_seed_mask > 0, iterations=wall_reach)
+            for cid_u in range(1, n_cc + 1):
+                if cid_u in border_labels or cid_u in cc_labels or cid_u in stair_ccs:
+                    continue
+                u_mask = (labeled == cid_u) & (final_seed_mask == 0)
+                a_u = int(np.sum(u_mask))
+                if a_u < min_adj_unlab or not np.any(u_mask & cur_dil):
+                    continue
+                ys_u, xs_u = np.where(u_mask)
+                bw_u = int(xs_u.max() - xs_u.min() + 1)
+                bh_u = int(ys_u.max() - ys_u.min() + 1)
+                fill_u = a_u / max(1, bw_u * bh_u)
+                if fill_u < 0.25 or max(bw_u, bh_u) / max(1, min(bw_u, bh_u)) > 14.0:
+                    continue
+                area_est_sqm = (a_u / max(1.0, float(w_px * h_px))) * (default_width_m * default_width_m * 0.65)
+                if max(bw_u, bh_u) / max(1, min(bw_u, bh_u)) >= 2.8 and ys_u.max() > h_px * 0.72:
+                    u_lbl = "48\" Wide Balcony"
+                elif area_est_sqm <= 4.5:
+                    u_lbl = "Toilet"
+                else:
+                    u_lbl = f"Room {next_rid}"
+                final_seed_mask[u_mask] = next_rid
+                room_meta[next_rid] = (u_lbl, None)
+                cc_labels[cid_u] = [(float(xs_u.mean()), float(h_px - ys_u.mean()), u_lbl, None)]
+                next_rid += 1
+                added_any = True
+            if not added_any:
+                break
+
+    # Fallback: if image/PDF has unlabeled enclosed components (>= 2500px), keep them cleanly
+    if not room_meta:
+        min_unlab = max(500, round(w_px * h_px * 0.003))
+        for cid_u in range(1, n_cc + 1):
+            if cid_u in border_labels:
+                continue
+            u_mask = labeled == cid_u
+            if int(np.sum(u_mask)) >= min_unlab:
+                final_seed_mask[u_mask] = next_rid
+                room_meta[next_rid] = (f"PDF Room {next_rid}", None)
+                next_rid += 1
+
+    if not room_meta:
+        return {"rooms": [], "door_pts_mm": [], "win_pts_mm": [], "columns_mm": [], "width_m": default_width_m, "depth_m": default_width_m * 0.85, "scale_calibrated": False}
+
+    # Expand room masks across interior CAD walls inside the building hull -> ZERO party-wall gaps!
+    rooms_nz = final_seed_mask > 0
+    dist_to_room, nearest_coords = ndi.distance_transform_edt(~rooms_nz, return_indices=True)
+    bldg_filled = ndi.binary_fill_holes(rooms_nz | fused_walls)
+    max_expand_px = max(6.0, w_px * 0.007)
+    expand_mask = (~rooms_nz) & bldg_filled & (dist_to_room <= max_expand_px)
+    expanded = final_seed_mask.copy()
+    expanded[expand_mask] = final_seed_mask[nearest_coords[0][expand_mask], nearest_coords[1][expand_mask]]
+
+    px_to_pt = w_pg / float(w_px)
+    bldg_xs = np.where(np.any(rooms_nz, axis=0))[0]
+    bldg_span_pt = max(1.0, float(int(bldg_xs.max()) - int(bldg_xs.min())) * px_to_pt) if len(bldg_xs) else w_pg
+    scale_mm_pt = max(6000.0, default_width_m * 1000.0) / bldg_span_pt
+    scale_calibrated = not auto_scale
+
+    if auto_scale:
+        scale_ests = [
+            math.sqrt((a_m2 * 1_000_000.0) / (int(np.sum(final_seed_mask == rid)) * (px_to_pt**2)))
+            for rid, (_lbl, a_m2) in room_meta.items()
+            if a_m2 is not None and int(np.sum(final_seed_mask == rid)) >= max(300, round(w_px * h_px * 0.0005))
+        ]
+        if scale_ests:
+            scale_ests.sort()
+            cand_s = scale_ests[len(scale_ests) // 2]
+            if 5.0 <= (bldg_span_pt * cand_s) / 1000.0 <= 120.0:
+                scale_mm_pt = cand_s
+                scale_calibrated = True
+
+    mm_per_px = px_to_pt * scale_mm_pt
+
+    raw_polys: dict[int, Polygon] = {}
+    all_xs: list[float] = []
+    all_ys: list[float] = []
+    for rid in sorted(room_meta):
+        p = _mask_to_orthogonal_poly_mm(expanded == rid, h_px=h_px, mm_per_px=mm_per_px)
+        if p is not None and p.area >= 600_000.0:
+            raw_polys[rid] = p
+            for cx, cy in list(p.exterior.coords)[:-1]:
+                all_xs.append(cx)
+                all_ys.append(cy)
+
+    if not raw_polys:
+        return {"rooms": [], "door_pts_mm": [], "win_pts_mm": [], "columns_mm": [], "width_m": default_width_m, "depth_m": default_width_m * 0.85, "scale_calibrated": False}
+
+    gx = _cluster_coords_1d(all_xs, tol=280.0)
+    gy = _cluster_coords_1d(all_ys, tol=280.0)
+    min_gx, min_gy = min(gx), min(gy)
+    gx_norm = [x - min_gx for x in gx]
+    gy_norm = [y - min_gy for y in gy]
+
+    snapped_polys: dict[int, Polygon] = {}
+    for rid, p in raw_polys.items():
+        coords = [
+            (_snap_coord_1d(cx - min_gx, gx_norm, tol=280.0), _snap_coord_1d(cy - min_gy, gy_norm, tol=280.0))
+            for cx, cy in list(p.exterior.coords)[:-1]
+        ]
+        dedup: list[tuple[int, int]] = []
+        for pt in coords:
+            if not dedup or pt != dedup[-1]:
+                dedup.append(pt)
+        if len(dedup) >= 3 and dedup[0] == dedup[-1]:
+            dedup = dedup[:-1]
+        if len(dedup) >= 3:
+            sp = Polygon(dedup).buffer(0)
+            if sp.geom_type == "MultiPolygon":
+                sp = max(sp.geoms, key=lambda g: g.area)
+            if isinstance(sp, Polygon) and sp.area >= 600_000.0:
+                snapped_polys[rid] = sp
+
+    placed_union: Any = None
+    clean_polys: dict[int, Polygon] = {}
+    for rid, sp in sorted(snapped_polys.items(), key=lambda kv: -kv[1].area):
+        cur: Any = sp
+        if placed_union is not None and cur.intersects(placed_union):
+            cur = cur.difference(placed_union).buffer(0)
+        if cur.geom_type == "MultiPolygon":
+            cur = max(cur.geoms, key=lambda g: g.area)
+        if isinstance(cur, Polygon) and not cur.is_empty and cur.area >= 600_000.0:
+            if placed_union is not None:
+                cur = snap(cur, placed_union, 260.0).buffer(0)
+                if cur.geom_type == "MultiPolygon":
+                    cur = max(cur.geoms, key=lambda g: g.area)
+                if cur.intersects(placed_union):
+                    cur = cur.difference(placed_union).buffer(0)
+                    if cur.geom_type == "MultiPolygon":
+                        cur = max(cur.geoms, key=lambda g: g.area)
+            if isinstance(cur, Polygon) and not cur.is_empty and cur.area >= 600_000.0:
+                clean_polys[rid] = cur
+                placed_union = cur if placed_union is None else unary_union([placed_union, cur]).buffer(0)
+
+    specs: list[dict[str, Any]] = []
+    for rid, poly in sorted(clean_polys.items()):
+        lbl, _a = room_meta[rid]
+        area_s = round(poly.area / 1_000_000.0, 2)
+        rt = _infer_room_type(lbl, area_s)
+        coords_out = [(round(cx), round(cy)) for cx, cy in list(poly.exterior.coords)[:-1]]
+        if len(coords_out) >= 3:
+            specs.append({
+                "space_id": f"cad_f{floor_index}_{rt}_{rid}",
+                "label": sanitize_untrusted_label(lbl) or f"Room {rid}",
+                "room_type": rt,
+                "floor_index": floor_index,
+                "polygon_mm": coords_out,
+            })
+
+    door_pts_mm = [
+        (round(dx * scale_mm_pt - min_gx), round(dy * scale_mm_pt - min_gy), max(650, min(1200, round(dw * scale_mm_pt))))
+        for dx, dy, dw in (raw_doors or [])
+    ]
+    win_pts_mm = [
+        (round(wx * scale_mm_pt - min_gx), round(wy * scale_mm_pt - min_gy), max(600, min(2400, round(ww * scale_mm_pt))))
+        for wx, wy, ww in (raw_wins or [])
+    ]
+    columns_mm = [
+        (
+            round(((x0 + x1) * 0.5) * scale_mm_pt - min_gx),
+            round(((y0 + y1) * 0.5) * scale_mm_pt - min_gy),
+            max(230, min(600, round(abs(x1 - x0) * scale_mm_pt / 50.0) * 50)),
+            max(230, min(600, round(abs(y1 - y0) * scale_mm_pt / 50.0) * 50)),
+        )
+        for x0, y0, x1, y1 in (raw_cols or [])
+    ]
+
+    all_x_mm = [p[0] for sp in specs for p in sp["polygon_mm"]]
+    all_y_mm = [p[1] for sp in specs for p in sp["polygon_mm"]]
+    bldg_w_m = round((max(all_x_mm) - min(all_x_mm)) / 1000.0, 2) if all_x_mm else default_width_m
+    bldg_d_m = round((max(all_y_mm) - min(all_y_mm)) / 1000.0, 2) if all_y_mm else default_width_m * 0.85
+
+    return {
+        "rooms": specs,
+        "door_pts_mm": door_pts_mm,
+        "win_pts_mm": win_pts_mm,
+        "columns_mm": columns_mm,
+        "width_m": max(6.0, bldg_w_m),
+        "depth_m": max(5.0, bldg_d_m),
+        "scale_calibrated": scale_calibrated,
+    }
 
 
 def _extract_true_cv_plan_from_image(
@@ -478,13 +942,32 @@ def _extract_vector_pdf_page(
     depth_m: float,
     floor_index: int,
     auto_scale: bool = False,
-) -> list[dict[str, Any]]:
-    """Extract enclosed architectural polygons and room text labels from a vector PDF page via pypdfium2."""
+) -> dict[str, Any]:
+    """Extract CAD color-layered walls, stairs, doors, windows, columns, compass orientation & zero-gap rooms from a vector PDF page."""
     import pypdfium2.raw as pdf_raw
 
+    w_pg, h_pg = page.get_size()
+    rot = page.get_rotation()
+    raw_w = h_pg if rot in (90, 270) else w_pg
+    raw_h = w_pg if rot in (90, 270) else h_pg
+
+    def _to_up(x: float, y: float) -> tuple[float, float]:
+        if rot == 270:
+            return (raw_h - y, x)
+        if rot == 90:
+            return (y, raw_w - x)
+        if rot == 180:
+            return (w_pg - x, h_pg - y)
+        return (x, y)
+
     tp = page.get_textpage()
-    raw_lines: list[tuple[tuple[float, float], tuple[float, float]]] = []
-    text_labels: list[tuple[float, float, str]] = []
+    raw_texts: list[tuple[float, float, str]] = []
+    wall_lines: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    win_lines: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    stair_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    col_boxes: list[tuple[float, float, float, float]] = []
+    door_arcs: list[tuple[float, float, float]] = []
+    win_pts: list[tuple[float, float, float]] = []
 
     for obj in page.get_objects():
         if obj.type == pdf_raw.FPDF_PAGEOBJ_TEXT:
@@ -492,149 +975,493 @@ def _extract_vector_pdf_page(
                 x0, y0, x1, y1 = obj.get_bounds()
                 txt = sanitize_untrusted_label(tp.get_text_bounded(x0, y0, x1, y1))
                 if txt:
-                    text_labels.append(((x0 + x1) * 0.5, (y0 + y1) * 0.5, txt))
+                    ux0, uy0 = _to_up(x0, y0)
+                    ux1, uy1 = _to_up(x1, y1)
+                    raw_texts.append(((ux0 + ux1) * 0.5, (uy0 + uy1) * 0.5, txt))
         elif obj.type == pdf_raw.FPDF_PAGEOBJ_PATH:
+            sr, sg, sb, sa = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
+            fr, fg, fb, fa = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
+            pdf_raw.FPDFPageObj_GetStrokeColor(obj.raw, ctypes.byref(sr), ctypes.byref(sg), ctypes.byref(sb), ctypes.byref(sa))
+            pdf_raw.FPDFPageObj_GetFillColor(obj.raw, ctypes.byref(fr), ctypes.byref(fg), ctypes.byref(fb), ctypes.byref(fa))
+            fill_mode, stroke_bool = ctypes.c_int(), ctypes.c_int()
+            pdf_raw.FPDFPath_GetDrawMode(obj.raw, ctypes.byref(fill_mode), ctypes.byref(stroke_bool))
+            col = (sr.value, sg.value, sb.value)
+            fcol = (fr.value, fg.value, fb.value)
+
+            bx0_r, by0_r, bx1_r, by1_r = obj.get_bounds()
+            ux0, uy0 = _to_up(bx0_r, by0_r)
+            ux1, uy1 = _to_up(bx1_r, by1_r)
+            lx0, ly0, lx1, ly1 = min(ux0, ux1), min(uy0, uy1), max(ux0, ux1), max(uy0, uy1)
+            bw, bh = lx1 - lx0, ly1 - ly0
+            if (bw >= 0.92 * w_pg and (ly0 <= 0.05 * h_pg or ly1 >= 0.95 * h_pg)) or (
+                bh >= 0.92 * h_pg and (lx0 <= 0.05 * w_pg or lx1 >= 0.95 * w_pg)
+            ):
+                continue
+            if fill_mode.value != 0 and (
+                (fcol[0] > 160 and fcol[1] < 80 and fcol[2] < 80) or max(fcol) <= 50
+            ) and 3.0 <= max(bw, bh) <= 45.0:
+                col_boxes.append((lx0, ly0, lx1, ly1))
+                continue
+            # Filter warm chromatic CAD furniture strokes (beds, sofas, stoves, WCs)
+            if col[0] > col[2] + 35 and col[1] > col[2] + 20 and not (col[0] > 160 and col[1] < 80):
+                continue
+
             n_seg = pdf_raw.FPDFPath_CountSegments(obj.raw)
             if n_seg < 2 or n_seg > 4000:
                 continue
             mat = obj.get_matrix()
             pts_cur: list[tuple[float, float]] = []
+            segs_this: list[tuple[tuple[float, float], tuple[float, float]]] = []
             start_pt: tuple[float, float] | None = None
             for i in range(n_seg):
                 seg = pdf_raw.FPDFPath_GetPathSegment(obj.raw, i)
                 px_c, py_c = ctypes.c_float(), ctypes.c_float()
                 pdf_raw.FPDFPathSegment_GetPoint(seg, ctypes.byref(px_c), ctypes.byref(py_c))
                 wx, wy = mat.on_point(float(px_c.value), float(py_c.value))
+                ux, uy = _to_up(wx, wy)
                 seg_type = pdf_raw.FPDFPathSegment_GetType(seg)
                 is_close = bool(pdf_raw.FPDFPathSegment_GetClose(seg))
                 if seg_type == pdf_raw.FPDF_SEGMENT_MOVETO:
-                    pts_cur = [(wx, wy)]
-                    start_pt = (wx, wy)
+                    pts_cur = [(ux, uy)]
+                    start_pt = (ux, uy)
                 else:
                     if pts_cur:
-                        raw_lines.append((pts_cur[-1], (wx, wy)))
-                    pts_cur.append((wx, wy))
+                        segs_this.append((pts_cur[-1], (ux, uy)))
+                    pts_cur.append((ux, uy))
                     if is_close and start_pt is not None:
-                        raw_lines.append(((wx, wy), start_pt))
+                        segs_this.append(((ux, uy), start_pt))
 
-    if len(raw_lines) < 4:
-        return []
+            is_dark_wall = max(col) <= 75
+            is_red_rail = col[0] > 160 and col[1] < 80 and col[2] < 80 and fill_mode.value == 0 and max(bw, bh) >= 12.0
+            is_blue_win = col[2] > 150 and col[0] < 80 and 0 < col[1] <= 120 or col == (0, 0, 221)
+            is_blue_door = col == (0, 0, 255)
+            # Detect steel-blue chromatic stair treads/strings while excluding neutral grey wardrobe/shelf hatching
+            is_stair_tint = (col == (74, 112, 149)) or (col[2] >= col[0] + 25 and col[1] >= 75 and 15.0 <= max(bw, bh) <= 140.0)
 
-    all_x = [p[0] for seg in raw_lines for p in seg]
-    all_y = [p[1] for seg in raw_lines for p in seg]
-    min_x, max_x = min(all_x), max(all_x)
-    min_y, max_y = min(all_y), max(all_y)
-    span_x = max(1.0, max_x - min_x)
-    span_y = max(1.0, max_y - min_y)
+            if is_dark_wall or is_red_rail:
+                wall_lines.extend(segs_this)
+            elif is_blue_win and not is_blue_door:
+                win_lines.extend(segs_this)
+                if max(bw, bh) >= 10.0:
+                    win_pts.append(((lx0 + lx1) * 0.5, (ly0 + ly1) * 0.5, max(bw, bh)))
+            elif is_blue_door:
+                if 14.0 <= max(bw, bh) <= 60.0 and n_seg >= 6:
+                    door_arcs.append(((lx0 + lx1) * 0.5, (ly0 + ly1) * 0.5, max(bw, bh)))
+                elif max(bw, bh) >= 12.0:
+                    win_lines.extend(segs_this)
+                    win_pts.append(((lx0 + lx1) * 0.5, (ly0 + ly1) * 0.5, max(bw, bh)))
+            elif is_stair_tint:
+                stair_segs.extend(segs_this)
 
-    # Filter out outer titleblock/sheet border lines spanning >= 92% of page bounds
-    filtered_lines = []
-    for a, b in raw_lines:
-        seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
-        if seg_len <= 2.0:
+    if len(wall_lines) < 4:
+        return {"rooms": [], "door_pts_mm": [], "win_pts_mm": [], "columns_mm": [], "north_angle_deg": 0.0, "compass_found": False, "width_m": width_m, "depth_m": depth_m, "scale_calibrated": False}
+
+    north_deg, compass_found = _detect_pdf_compass_north_deg(raw_texts)
+
+    # Merge adjacent room titles + imperial dimension lines into enriched labels
+    _dim_re = re.compile(r"(\d+)['′]\s*-?\s*(\d+)?[\"″]?\s*[xX×]\s*(\d+)['′]\s*-?\s*(\d+)?[\"″]?")
+    _wide_re = re.compile(r"(\d+)\s*['′\"]{1,2}\s*WIDE", re.IGNORECASE)
+    _room_kw_re = re.compile(r"\b(bedroom|living|kitchen|toilet|bath|wc|balcony|passage|corridor|stair|study|dining|foyer|ots|hall|lobby)\b", re.IGNORECASE)
+
+    room_labels: list[tuple[float, float, str, float | None]] = []
+    used_lbl: set[int] = set()
+    skip_toks = {"N", "S", "E", "W", "NE", "NW", "EN", "ES", "SW", "SE", "FRIDGE"}
+    for i, (tx, ty, tstr) in enumerate(raw_texts):
+        if i in used_lbl or tstr.strip().upper() in skip_toks:
             continue
-        dx_s, dy_s = abs(b[0] - a[0]), abs(b[1] - a[1])
-        is_sheet_frame = (
-            (dx_s >= 0.92 * span_x and (a[1] <= min_y + 0.03 * span_y or a[1] >= max_y - 0.03 * span_y))
-            or (dy_s >= 0.92 * span_y and (a[0] <= min_x + 0.03 * span_x or a[0] >= max_x - 0.03 * span_x))
-        )
-        if not is_sheet_frame:
-            filtered_lines.append((a, b))
-    if len(filtered_lines) < 4:
-        filtered_lines = [(a, b) for a, b in raw_lines if math.hypot(b[0] - a[0], b[1] - a[1]) > 2.0]
-
-    # Auto-infer imperial building width from matched room dimension text when scale is uncalibrated
-    fx_x = [p[0] for seg in filtered_lines for p in seg] or all_x
-    fy_y = [p[1] for seg in filtered_lines for p in seg] or all_y
-    f_min_x, f_max_x = min(fx_x), max(fx_x)
-    f_min_y = min(fy_y)
-    f_span_x = max(1.0, f_max_x - f_min_x)
-
-    w_mm = max(6000.0, width_m * 1000.0)
-    scale = w_mm / f_span_x
-
-    if auto_scale and text_labels:
-        _dim_re = re.compile(r"(\d+)['′]\s*-?\s*(\d+)?[\"″]?\s*[xX×]\s*(\d+)['′]\s*-?\s*(\d+)?[\"″]?")
-        pt_lines = [LineString([a, b]) for a, b in filtered_lines]
-        with contextlib.suppress(Exception):
-            pt_polys = [p for p in polygonize(unary_union(pt_lines)) if p.area >= 400.0]
-            scale_ests: list[float] = []
-            for p_pt in pt_polys:
-                if any(q.area < p_pt.area * 0.78 and p_pt.contains(q.representative_point()) for q in pt_polys if q is not p_pt):
-                    continue
-                for lx, ly, ltxt in text_labels:
-                    m_dim = _dim_re.search(ltxt)
-                    if m_dim and p_pt.contains(Point(lx, ly)):
-                        rw_ft = int(m_dim.group(1)) + int(m_dim.group(2) or 0) / 12.0
-                        rd_ft = int(m_dim.group(3)) + int(m_dim.group(4) or 0) / 12.0
-                        area_mm2 = rw_ft * rd_ft * (304.8 ** 2)
-                        s_est = math.sqrt(area_mm2 / p_pt.area)
-                        if 5.0 <= (f_span_x * s_est) / 1000.0 <= 120.0:
-                            scale_ests.append(s_est)
+        if _room_kw_re.search(tstr):
+            used_lbl.add(i)
+            full_lbl = tstr
+            area_est: float | None = None
+            m_inline = _dim_re.search(tstr)
+            if m_inline:
+                area_est = (int(m_inline.group(1)) + int(m_inline.group(2) or 0) / 12.0) * (
+                    int(m_inline.group(3)) + int(m_inline.group(4) or 0) / 12.0
+                ) * (0.3048**2)
+            else:
+                for j, (ox, oy, ostr) in enumerate(raw_texts):
+                    if j == i or j in used_lbl:
+                        continue
+                    if math.hypot(ox - tx, oy - ty) <= 24.0 and (_dim_re.search(ostr) or _wide_re.search(ostr)):
+                        used_lbl.add(j)
+                        full_lbl = f"{ostr} {full_lbl}" if _wide_re.search(ostr) else f"{full_lbl} {ostr}"
+                        m = _dim_re.search(ostr)
+                        if m:
+                            area_est = (int(m.group(1)) + int(m.group(2) or 0) / 12.0) * (
+                                int(m.group(3)) + int(m.group(4) or 0) / 12.0
+                            ) * (0.3048**2)
                         break
-            if scale_ests:
-                scale_ests.sort()
-                scale = scale_ests[len(scale_ests) // 2]
-                w_mm = max(6000.0, f_span_x * scale)
+            room_labels.append((tx, ty, re.sub(r"\s+", " ", full_lbl).strip(), area_est))
 
-    scaled_lines = [
-        LineString([((a[0] - f_min_x) * scale, (a[1] - f_min_y) * scale), ((b[0] - f_min_x) * scale, (b[1] - f_min_y) * scale)])
-        for a, b in filtered_lines
-    ]
-    noded_lines = unary_union(scaled_lines)
-    raw_cycles = [p for p in polygonize(noded_lines) if p.area >= 1_200_000.0]
-    if len(raw_cycles) < 2:
-        return []
+    # Cluster dense parallel stair treads into stairwell polygons + keep long enclosing rails
+    tread_boxes = []
+    for a, b in stair_segs:
+        slen = math.hypot(b[0] - a[0], b[1] - a[1])
+        if slen >= 55.0:
+            wall_lines.append((a, b))
+        elif 15.0 <= slen <= 55.0:
+            tread_boxes.append(LineString([a, b]).buffer(8.0))
+    stair_polys: list[Polygon] = []
+    if tread_boxes:
+        u_st = unary_union(tread_boxes)
+        for g in (list(u_st.geoms) if hasattr(u_st, "geoms") else [u_st]):
+            gb = g.bounds
+            if isinstance(g, Polygon) and g.area >= 1200.0 and min(gb[2] - gb[0], gb[3] - gb[1]) >= 22.0 and max(gb[2] - gb[0], gb[3] - gb[1]) >= 45.0:
+                stair_polys.append(
+                    Polygon([(gb[0] + 6, gb[1] + 6), (gb[2] - 6, gb[1] + 6), (gb[2] - 6, gb[3] - 6), (gb[0] + 6, gb[3] - 6)])
+                )
 
-    # Reject thin double-wall cavity slivers (half-width <= 350mm), keeping real rooms, passages & balconies
-    non_sliver = [p for p in raw_cycles if not p.buffer(-350.0).is_empty]
-    cycles = non_sliver if len(non_sliver) >= 2 else raw_cycles
+    # Bridge aligned collinear H/V wall gaps (doors & cased openings <= 65pt)
+    h_walls: list[tuple[float, float, float]] = []
+    v_walls: list[tuple[float, float, float]] = []
+    for a, b in wall_lines:
+        dx, dy = abs(b[0] - a[0]), abs(b[1] - a[1])
+        if dx < 1.0 and dy >= 3.0:
+            v_walls.append((round((a[0] + b[0]) * 0.5, 1), min(a[1], b[1]), max(a[1], b[1])))
+        elif dy < 1.0 and dx >= 3.0:
+            h_walls.append((round((a[1] + b[1]) * 0.5, 1), min(a[0], b[0]), max(a[0], b[0])))
 
-    # Drop outer container wrappers that strictly enclose 2+ inner rooms
-    max_area = max(p.area for p in cycles)
-    non_wrappers: list[Polygon] = []
-    for p in cycles:
-        if p.area >= max_area * 0.92 and len(cycles) >= 3:
+    bridges: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for axes_list, is_h in ((h_walls, True), (v_walls, False)):
+        clusters: list[list[tuple[float, float, float]]] = []
+        for item in sorted(axes_list, key=lambda t: t[0]):
+            if not clusters or abs(item[0] - clusters[-1][0][0]) > 3.5:
+                clusters.append([item])
+            else:
+                clusters[-1].append(item)
+        for cl in clusters:
+            coord = sum(c[0] for c in cl) / len(cl)
+            intervals = sorted((c[1], c[2]) for c in cl)
+            _cur_s, cur_e = intervals[0]
+            for s, e in intervals[1:]:
+                if 1.0 < s - cur_e <= 65.0:
+                    bridges.append(((cur_e, coord), (s, coord)) if is_h else ((coord, cur_e), (coord, s)))
+                _cur_s, cur_e = s, max(cur_e, e)
+
+    w_px = 1600
+    h_px = max(400, round(w_px * h_pg / max(1.0, w_pg)))
+    sx, sy = w_px / max(1.0, w_pg), h_px / max(1.0, h_pg)
+
+    def _pt_px(x: float, y: float) -> tuple[int, int]:
+        return (max(0, min(w_px - 1, round(x * sx))), max(0, min(h_px - 1, round((h_pg - y) * sy))))
+
+    img = Image.new("L", (w_px, h_px), 0)
+    dr = ImageDraw.Draw(img)
+    for a, b in wall_lines:
+        dr.line([_pt_px(*a), _pt_px(*b)], fill=255, width=3)
+    for a, b in win_lines:
+        dr.line([_pt_px(*a), _pt_px(*b)], fill=255, width=2)
+    for a, b in bridges:
+        dr.line([_pt_px(*a), _pt_px(*b)], fill=255, width=2)
+    for x0, y0, x1, y1 in col_boxes:
+        p0, p1 = _pt_px(x0, y1), _pt_px(x1, y0)
+        dr.rectangle([min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])], fill=255)
+    for sp_p in stair_polys:
+        dr.line([_pt_px(px, py) for px, py in list(sp_p.exterior.coords)], fill=255, width=3)
+
+    wall_mask = np.asarray(img) > 128
+    fused_walls = ndi.binary_closing(wall_mask, structure=np.ones((7, 7), dtype=bool))
+
+    out = _segment_and_vectorize_cad_grid(
+        fused_walls=fused_walls,
+        w_px=w_px,
+        h_px=h_px,
+        w_pg=w_pg,
+        room_labels=room_labels,
+        stair_polys=stair_polys,
+        pt_px_fn=_pt_px,
+        floor_index=floor_index,
+        default_width_m=width_m,
+        auto_scale=auto_scale,
+        raw_doors=door_arcs,
+        raw_wins=win_pts,
+        raw_cols=col_boxes,
+    )
+    out["north_angle_deg"] = north_deg
+    out["compass_found"] = compass_found
+    return out
+
+
+def _snap_normalized_rects_flush(specs: list[dict[str, Any]], *, tol_mm: float = 380.0) -> list[dict[str, Any]]:
+    """Cluster nearby box edges across rooms so touching normalized rooms share exact party walls."""
+    if len(specs) < 2:
+        return specs
+    xs: list[float] = []
+    ys: list[float] = []
+    for sp in specs:
+        for px, py in sp.get("polygon_mm", []):
+            xs.append(px)
+            ys.append(py)
+    if not xs or not ys:
+        return specs
+    gx = _cluster_coords_1d(xs, tol=tol_mm)
+    gy = _cluster_coords_1d(ys, tol=tol_mm)
+    out: list[dict[str, Any]] = []
+    for sp in specs:
+        pts = [(_snap_coord_1d(px, gx, tol=tol_mm), _snap_coord_1d(py, gy, tol=tol_mm)) for px, py in sp.get("polygon_mm", [])]
+        nsp = dict(sp)
+        if len(pts) >= 3 and Polygon(pts).is_valid and Polygon(pts).area >= 400_000.0:
+            nsp["polygon_mm"] = pts
+        out.append(nsp)
+    return out
+
+
+def _connect_and_fenestrate_level(
+    sp_l: dict[str, SpaceVolume],
+    v_l: dict[str, DCELVertex],
+    w_l: dict[str, WallSegment],
+    op_l: dict[str, OpeningHost],
+    *,
+    level_id: str,
+    door_pts_mm: list[tuple[int, int, int]] | None = None,
+    win_pts_mm: list[tuple[int, int, int]] | None = None,
+) -> None:
+    """Place CAD-matched & connectivity-guaranteed doors plus CAD-matched windows on a compiled level."""
+    shared_w = [w for w in w_l.values() if w.left_space_id and w.right_space_id]
+    ext_w = [w for w in w_l.values() if not (w.left_space_id and w.right_space_id)]
+    placed_wall_ids: set[str] = {op.wall_id for op in op_l.values()}
+
+    # 1. CAD-detected door arcs matched to nearest shared wall
+    for dx, dy, dw in door_pts_mm or []:
+        p_d = Point(dx, dy)
+        best_w: WallSegment | None = None
+        best_d = 950.0
+        best_u = 0.5
+        for w in shared_w:
+            if w.wall_id in placed_wall_ids or w.length_mm < 750:
+                continue
+            va, vb = v_l.get(w.v_start), v_l.get(w.v_end)
+            if not va or not vb:
+                continue
+            line = LineString([(va.x_mm, va.y_mm), (vb.x_mm, vb.y_mm)])
+            dist = line.distance(p_d)
+            if dist < best_d:
+                best_d = dist
+                best_w = w
+                best_u = max(0.18, min(0.82, line.project(p_d, normalized=True)))
+        if best_w is not None and best_w.left_space_id and best_w.right_space_id:
+            placed_wall_ids.add(best_w.wall_id)
+            rts = {sp_l[best_w.left_space_id].room_type, sp_l[best_w.right_space_id].room_type}
+            is_bath = "bathroom" in rts
+            is_balc = "balcony" in rts
+            otype = "bath_door" if is_bath else ("sliding_door" if is_balc else "room_door")
+            bid = "D_BATH_750" if is_bath else ("D_SLIDING_1500" if is_balc else "D_ROOM_900")
+            w_mm = 750 if is_bath else (min(1500, max(900, best_w.length_mm - 200)) if is_balc else min(900, max(750, dw)))
+            oid = f"door_{level_id}_cad_{len(op_l) + 1}"
+            op_l[oid] = OpeningHost(
+                opening_id=oid,
+                semantic_slug=oid,
+                wall_id=best_w.wall_id,
+                block_id=bid,
+                opening_type=otype,
+                u_pos=best_u,
+                width_mm=w_mm,
+                height_mm=2100,
+                sill_mm=0,
+                connects_spaces=[best_w.left_space_id, best_w.right_space_id],
+            )
+
+    # 2. Union-Find connectivity pass ensuring 100% of spaces connect across doors
+    parent = {sid: sid for sid in sp_l}
+
+    def _find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for op in op_l.values():
+        if "door" in op.opening_type and len(op.connects_spaces) == 2:
+            a, b = op.connects_spaces
+            if a in parent and b in parent and _find(a) != _find(b):
+                parent[_find(a)] = _find(b)
+
+    for strict_pass in (True, False):
+        for w in sorted(shared_w, key=lambda x: -x.length_mm):
+            if w.wall_id in placed_wall_ids or w.length_mm < 750:
+                continue
+            a, b = w.left_space_id, w.right_space_id
+            if not a or not b or _find(a) == _find(b):
+                continue
+            rts = {sp_l[a].room_type, sp_l[b].room_type}
+            if strict_pass and ("bathroom" in rts and "kitchen" in rts or "bathroom" in rts and "staircase" in rts):
+                continue
+            parent[_find(a)] = _find(b)
+            placed_wall_ids.add(w.wall_id)
+            is_bath = "bathroom" in rts
+            is_balc = "balcony" in rts
+            is_parking_stair = "parking" in rts and "staircase" in rts
+            otype = "bath_door" if is_bath else ("sliding_door" if is_balc else ("main_door" if is_parking_stair else "room_door"))
+            bid = "D_BATH_750" if is_bath else ("D_SLIDING_1500" if is_balc else ("D_MAIN_1050" if is_parking_stair else "D_ROOM_900"))
+            oid = f"door_{level_id}_{len(op_l) + 1}"
+            op_l[oid] = OpeningHost(
+                opening_id=oid,
+                semantic_slug=oid,
+                wall_id=w.wall_id,
+                block_id=bid,
+                opening_type=otype,
+                u_pos=0.5,
+                width_mm=750 if is_bath else min(900 if not is_balc else 1400, max(700, w.length_mm - 150)),
+                height_mm=2100,
+                sill_mm=0,
+                connects_spaces=[a, b],
+            )
+
+    # 3. CAD-detected blue glazing strips matched to exterior walls
+    for wx, wy, ww in win_pts_mm or []:
+        p_w = Point(wx, wy)
+        best_w = None
+        best_d = 950.0
+        best_u = 0.5
+        for w in ext_w:
+            if w.wall_id in placed_wall_ids or w.length_mm < 900 or w.wall_type in {"parapet", "open_bay"}:
+                continue
+            va, vb = v_l.get(w.v_start), v_l.get(w.v_end)
+            if not va or not vb:
+                continue
+            line = LineString([(va.x_mm, va.y_mm), (vb.x_mm, vb.y_mm)])
+            dist = line.distance(p_w)
+            if dist < best_d:
+                best_d = dist
+                best_w = w
+                best_u = max(0.20, min(0.80, line.project(p_w, normalized=True)))
+        if best_w is not None:
+            owner = best_w.left_space_id or best_w.right_space_id
+            ort = sp_l[owner].room_type if owner and owner in sp_l else "bedroom"
+            if ort in {"ots", "parking", "balcony"}:
+                continue
+            placed_wall_ids.add(best_w.wall_id)
+            is_vent = ort == "bathroom"
+            w_mm = 600 if is_vent else min(1500, max(900, min(ww, best_w.length_mm - 250)))
+            oid = f"win_{level_id}_{len(op_l) + 1}"
+            op_l[oid] = OpeningHost(
+                opening_id=oid,
+                semantic_slug=oid,
+                wall_id=best_w.wall_id,
+                block_id="V_600" if is_vent else "W_STD_1500",
+                opening_type="ventilator" if is_vent else "window",
+                u_pos=best_u,
+                width_mm=w_mm,
+                height_mm=600 if is_vent else 1200,
+                sill_mm=1500 if is_vent else 900,
+                connects_spaces=[owner] if owner else [],
+            )
+
+
+def _extract_cad_png_with_vlm_fusion(
+    img_bytes: bytes,
+    *,
+    width_m: float,
+    depth_m: float,
+    vlm_rooms: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Fuse pixel-accurate CAD wall watershed segmentation with VLM semantic labels on crisp white-paper plan images."""
+    with Image.open(io.BytesIO(img_bytes)) as im_raw:
+        w0, h0 = im_raw.size
+        if w0 < 500 or h0 < 350:
+            return None
+        if 1000 <= w0 <= 2400:
+            w_px, h_px = w0, h0
+            rgb = np.asarray(im_raw.convert("RGB"), dtype=np.uint8)
+        else:
+            w_px = min(2000, max(1100, w0))
+            h_px = max(350, round(w_px * h0 / max(1.0, float(w0))))
+            rgb = np.asarray(im_raw.convert("RGB").resize((w_px, h_px), Image.Resampling.NEAREST), dtype=np.uint8)
+
+    gray = np.mean(rgb.astype(np.float32), axis=2)
+    sat = np.max(rgb, axis=2).astype(np.float32) - np.min(rgb, axis=2).astype(np.float32)
+    white_frac = float(np.mean((gray > 215.0) & (sat < 28.0)))
+    if white_frac < 0.42:
+        return None
+
+    r, g, b = rgb[:, :, 0].astype(np.int32), rgb[:, :, 1].astype(np.int32), rgb[:, :, 2].astype(np.int32)
+    is_red_feat = (r > 150) & (g < 115) & (b < 115)
+    is_blue_feat = (b > 130) & (r < 115) & (g < 145)
+    is_dark_wall = (gray <= 165.0) & (sat <= 55.0)
+    is_warm_furn = (r > b + 30) & (g > b + 15) & ~is_red_feat
+
+    # Suppress page border frame (>85% span) cleanly and heal 1px anti-aliased wall breaks
+    mask = (is_dark_wall | is_red_feat | is_blue_feat) & ~is_warm_furn
+    mask[np.mean(mask, axis=1) > 0.85, :] = False
+    mask[:, np.mean(mask, axis=0) > 0.85] = False
+    mask = ndi.binary_dilation(mask, iterations=1)
+
+    # Close doorway/window breaks smoothly along H & V walls (~1.2m door opening scale)
+    g_len = max(45, round(w_px * 0.036))
+    closed = (
+        ndi.binary_closing(mask, structure=np.ones((7, 7), dtype=bool))
+        | ndi.binary_closing(mask, structure=np.ones((1, g_len), dtype=bool))
+        | ndi.binary_closing(mask, structure=np.ones((g_len, 1), dtype=bool))
+    )
+
+    _dim_re = re.compile(r"(\d+)['′]\s*-?\s*(\d+)?[\"″]?\s*[xX×]\s*(\d+)['′]\s*-?\s*(\d+)?[\"″]?")
+    room_labels: list[tuple[float, float, str, float | None]] = []
+    for rm in vlm_rooms:
+        if not isinstance(rm, dict) or "x_norm" not in rm:
             continue
-        inner_count = sum(
-            1 for q in cycles if q is not p and q.area < p.area * 0.78 and p.contains(q.representative_point())
-        )
-        if inner_count >= 2:
-            continue
-        non_wrappers.append(p)
-    chosen = non_wrappers if len(non_wrappers) >= 2 else cycles
-    chosen.sort(key=lambda p: (round(p.bounds[1] / 2500.0), round(p.bounds[0] / 2500.0), -p.area))
+        cx = (float(rm.get("x_norm", 0.0)) + float(rm.get("w_norm", 0.1)) * 0.5) * float(w_px)
+        cy = (1.0 - float(rm.get("y_norm", 0.0)) - float(rm.get("h_norm", 0.1)) * 0.5) * float(h_px)
+        lbl = sanitize_untrusted_label(str(rm.get("label") or rm.get("room_type") or "Room"))
+        a_est: float | None = None
+        m = _dim_re.search(lbl)
+        if m:
+            a_est = (int(m.group(1)) + int(m.group(2) or 0) / 12.0) * (
+                int(m.group(3)) + int(m.group(4) or 0) / 12.0
+            ) * (0.3048**2)
+        room_labels.append((cx, cy, lbl, a_est))
 
-    def _pick_best_label(poly: Polygon, idx: int) -> str:
-        cands: list[str] = []
-        for lx, ly, ltxt in text_labels:
-            pt_mm = Point((lx - f_min_x) * scale, (ly - f_min_y) * scale)
-            if poly.contains(pt_mm):
-                cands.append(ltxt)
-        room_kw = ("living", "bed", "master", "kitchen", "toilet", "bath", "balcon", "passage", "stair", "study", "dining", "hall", "ots", "foyer")
-        for c in cands:
-            if any(k in c.lower() for k in room_kw):
-                return c
-        for c in cands:
-            if "fridge" not in c.lower() and any(ch.isalpha() for ch in c):
-                return c
-        return f"PDF Room {idx + 1}"
+    # Extract filled red column centroids from compact red blobs
+    raw_cols: list[tuple[float, float, float, float]] = []
+    col_lbl, n_col = ndi.label(is_red_feat)
+    for k in range(1, n_col + 1):
+        ys_c, xs_c = np.where(col_lbl == k)
+        if 12 <= len(xs_c) <= 1800:
+            bw, bh = int(xs_c.max() - xs_c.min() + 1), int(ys_c.max() - ys_c.min() + 1)
+            if max(bw, bh) <= round(w_px * 0.04) and len(xs_c) / max(1, bw * bh) >= 0.55:
+                raw_cols.append((float(xs_c.min()), float(h_px - 1 - ys_c.max()), float(xs_c.max()), float(h_px - 1 - ys_c.min())))
 
-    specs: list[dict[str, Any]] = []
-    for idx, poly in enumerate(chosen[:40]):
-        coords = [(round(px / 50.0) * 50, round(py / 50.0) * 50) for px, py in list(poly.exterior.coords)[:-1]]
-        if len(coords) < 3:
+    # Extract staircase clusters from parallel steel-blue tread groups (ignoring pure desaturated blue fixtures r==g)
+    is_stair_blue = (b >= 115) & (b <= 195) & (g - r >= 18) & (b - g >= 18) & (r <= 115)
+    png_stair_polys: list[Polygon] = []
+    min_tread_side = max(22, round(w_px * 0.014))
+    stair_dil = ndi.binary_dilation(is_stair_blue, structure=np.ones((22, 22), dtype=bool))
+    st_lbl, n_st = ndi.label(stair_dil)
+    for k in range(1, n_st + 1):
+        ys_s, xs_s = np.where(st_lbl == k)
+        if len(xs_s) < max(2000, round(w_px * h_px * 0.001)):
             continue
-        area_s = round(poly.area / 1_000_000.0, 2)
-        lbl = _pick_best_label(poly, idx)
-        specs.append({
-            "space_id": f"pdf_f{floor_index}_room_{idx + 1}",
-            "label": lbl,
-            "room_type": _infer_room_type(lbl, area_s),
-            "floor_index": floor_index,
-            "polygon_mm": coords,
-        })
-    return specs
+        bw = int(xs_s.max() - xs_s.min() + 1)
+        bh = int(ys_s.max() - ys_s.min() + 1)
+        if min(bw, bh) >= min_tread_side and max(bw, bh) <= round(w_px * 0.25):
+            raw_blue_in_box = int(np.sum(is_stair_blue[ys_s.min() : ys_s.max() + 1, xs_s.min() : xs_s.max() + 1]))
+            if raw_blue_in_box >= 180:
+                png_stair_polys.append(
+                    box(
+                        float(xs_s.min()),
+                        float(h_px - 1 - ys_s.max()),
+                        float(xs_s.max()),
+                        float(h_px - 1 - ys_s.min()),
+                    )
+                )
+
+    def _pt_px_img(x: float, y: float) -> tuple[int, int]:
+        return (max(0, min(w_px - 1, round(x))), max(0, min(h_px - 1, round(h_px - y))))
+
+    out = _segment_and_vectorize_cad_grid(
+        fused_walls=closed,
+        w_px=w_px,
+        h_px=h_px,
+        w_pg=float(w_px),
+        room_labels=room_labels,
+        stair_polys=png_stair_polys,
+        pt_px_fn=_pt_px_img,
+        floor_index=0,
+        default_width_m=width_m,
+        auto_scale=any(l[3] is not None for l in room_labels),
+        raw_cols=raw_cols,
+        keep_unlabeled_pockets=True,
+    )
+    return out if len(out.get("rooms", [])) >= max(4, int(len(vlm_rooms) * 0.45)) else None
 
 
 def _compile_normalized_rooms(
@@ -647,23 +1474,30 @@ def _compile_normalized_rooms(
     extracted_theme: ArchitecturalTheme | None = None,
     source_origin: str = "image_ingest",
     scale_calibrated: bool = True,
+    door_pts_mm: list[tuple[int, int, int]] | None = None,
+    win_pts_mm: list[tuple[int, int, int]] | None = None,
+    columns_mm: list[tuple[int, int, int, int]] | None = None,
+    north_angle_deg: float = 0.0,
+    target_floor_override: int | None = None,
+    notes_out: list[str] | None = None,
 ) -> tuple[RealizedBIM, SiteSpec]:
     w_mm = max(6000, round(width_m * 1000.0))
     d_mm = max(6000, round(depth_m * 1000.0))
 
     by_floor: dict[int, list[dict[str, Any]]] = {}
+    has_norm_only = False
     for i, r in enumerate(rooms):
         f_idx = max(0, int(r.get("floor_index", 0)))
         if "polygon_mm" in r and len(r["polygon_mm"]) >= 3:
             spec = dict(r)
             spec.setdefault("space_id", f"room_f{f_idx}_{i + 1}")
         else:
+            has_norm_only = True
             x_n = max(0.0, min(0.98, float(r.get("x_norm", 0.0))))
             y_n = max(0.0, min(0.98, float(r.get("y_norm", 0.0))))
             w_n = max(0.02, min(1.0 - x_n, float(r.get("w_norm", 0.25))))
             h_n = max(0.02, min(1.0 - y_n, float(r.get("h_norm", 0.25))))
             x0 = round(x_n * w_mm / 50.0) * 50
-            # Flip image top-down y_norm into CAD bottom-up (+Y north) coordinates
             y0 = max(0, round((1.0 - y_n - h_n) * d_mm / 50.0) * 50)
             rw = max(1000, round(w_n * w_mm / 50.0) * 50)
             rh = max(1000, round(h_n * d_mm / 50.0) * 50)
@@ -679,6 +1513,68 @@ def _compile_normalized_rooms(
             }
         by_floor.setdefault(f_idx, []).append(spec)
 
+    if has_norm_only:
+        by_floor = {fi: _snap_normalized_rects_flush(fl_list) for fi, fl_list in by_floor.items()}
+
+    # If a single-floor ingested plan depicts an explicit upper storey (1st/2nd/3rd floor) or staircases,
+    # synthesize structurally grounded lower + upper storeys matching real architecture!
+    max_f_idx = max(by_floor.keys(), default=0)
+    has_stilt_podium = False
+    single_sheet_target = max(0, int(target_floor_override or 0))
+    has_extracted_stairs = any(sp.get("room_type") == "staircase" for sp in by_floor.get(0, []))
+
+    if max_f_idx == 0 and num_floors <= 1 and by_floor.get(0):
+        base_specs = by_floor[0]
+        eff_target = max(single_sheet_target, 1 if has_extracted_stairs else 0)
+        if eff_target >= 2:
+            # Ground Stilt Podium + Stair Cores (L0), Typical First Floor (L1), Imported Upper Floor (L_eff)
+            has_stilt_podium = True
+            stair_specs = [dict(sp, space_id=f"{sp['space_id']}_f0", floor_index=0) for sp in base_specs if sp.get("room_type") == "staircase"]
+            fp_polys = [Polygon(sp["polygon_mm"]) for sp in base_specs if len(sp.get("polygon_mm", [])) >= 3]
+            st_polys = [Polygon(sp["polygon_mm"]) for sp in stair_specs]
+            podium_specs = list(stair_specs)
+            if fp_polys:
+                fp_u = unary_union(fp_polys).buffer(0)
+                st_u = unary_union(st_polys).buffer(0) if st_polys else None
+                rem = fp_u.difference(st_u).buffer(0) if st_u is not None else fp_u
+                if rem.geom_type == "MultiPolygon":
+                    for k_p, sub_p in enumerate(rem.geoms):
+                        if sub_p.area >= 4_000_000.0:
+                            podium_specs.append({
+                                "space_id": f"stilt_deck_{k_p + 1}",
+                                "label": "Stilt Parking & Entrance Deck",
+                                "room_type": "parking",
+                                "floor_index": 0,
+                                "polygon_mm": [(round(x), round(y)) for x, y in list(sub_p.exterior.coords)[:-1]],
+                            })
+                elif isinstance(rem, Polygon) and rem.area >= 4_000_000.0:
+                    podium_specs.append({
+                        "space_id": "stilt_deck_1",
+                        "label": "Stilt Parking & Entrance Deck",
+                        "room_type": "parking",
+                        "floor_index": 0,
+                        "polygon_mm": [(round(x), round(y)) for x, y in list(rem.exterior.coords)[:-1]],
+                    })
+            by_floor[0] = podium_specs
+            for fi in range(1, eff_target + 1):
+                by_floor[fi] = [
+                    {**dict(sp), "space_id": f"{sp['space_id']}_f{fi}", "floor_index": fi}
+                    for sp in base_specs
+                ]
+            if notes_out is not None:
+                notes_out.append(
+                    f"Detected upper-floor drawing (Level L{eff_target}) with {len(stair_specs)} staircase core(s); synthesized Stilt/Ground podium (L0) and intermediate typical level(s) for accurate multi-floor structure & stair cores."
+                )
+        elif eff_target >= 1:
+            by_floor[1] = [
+                {**dict(sp), "space_id": f"{sp['space_id']}_f1", "floor_index": 1}
+                for sp in base_specs
+            ]
+            if notes_out is not None:
+                notes_out.append(
+                    "Detected upper-floor / staircase indicators on single-sheet drawing; built 2-storey stack (L0 + L1) with connected vertical stair core(s)."
+                )
+
     max_f_idx = max(by_floor.keys(), default=0)
     eff_floors = max(num_floors, max_f_idx + 1)
 
@@ -692,9 +1588,17 @@ def _compile_normalized_rooms(
     for f_idx in range(eff_floors):
         lid = f"L{f_idx}"
         z0 = f_idx * 3150
+        if f_idx == 0:
+            lbl_lv = "Stilt Parking Level" if has_stilt_podium else "Ground Floor"
+        elif f_idx == 1:
+            lbl_lv = "First Floor"
+        elif f_idx == 2:
+            lbl_lv = "Second Floor"
+        else:
+            lbl_lv = f"Level {f_idx}"
         lv = LevelBand(
             level_id=lid,
-            label="Ground Floor" if f_idx == 0 else f"Level {f_idx}",
+            label=lbl_lv,
             floor_index=f_idx,
             z_base_mm=z0,
             z_top_mm=z0 + 3150,
@@ -704,24 +1608,16 @@ def _compile_normalized_rooms(
         if not f_specs:
             continue
         sp_l, v_l, w_l, op_l = compile_arrangement_level(level=lv, space_specs=f_specs, door_pairs=[], registry=reg)
-        sids = list(sp_l.keys())
-        for a, b in itertools.pairwise(sids):
-            for w in w_l.values():
-                if {w.left_space_id, w.right_space_id} == {a, b} and w.length_mm >= 900:
-                    oid = f"door_{lid}_{a}_{b}"
-                    op_l[oid] = OpeningHost(
-                        opening_id=oid,
-                        semantic_slug=oid,
-                        wall_id=w.wall_id,
-                        block_id="D_ROOM_900",
-                        opening_type="room_door",
-                        u_pos=0.5,
-                        width_mm=900,
-                        height_mm=2100,
-                        sill_mm=0,
-                        connects_spaces=[a, b],
-                    )
-                    break
+        use_cad_marks = f_idx > 0 or not has_stilt_podium
+        _connect_and_fenestrate_level(
+            sp_l,
+            v_l,
+            w_l,
+            op_l,
+            level_id=lid,
+            door_pts_mm=door_pts_mm if use_cad_marks else None,
+            win_pts_mm=win_pts_mm if use_cad_marks else None,
+        )
         all_spaces.update(sp_l)
         all_verts[lid] = v_l
         all_walls.update(w_l)
@@ -731,19 +1627,41 @@ def _compile_normalized_rooms(
     all_y = [p[1] for sp in all_spaces.values() for p in sp.polygon_mm] or [0, d_mm]
     site = SiteSpec(
         plot_polygon_mm=[
-            (min(all_x) - 1500, min(all_y) - 1500),
-            (max(all_x) + 1500, min(all_y) - 1500),
-            (max(all_x) + 1500, max(all_y) + 1500),
-            (min(all_x) - 1500, max(all_y) + 1500),
+            (min(all_x) - 2200, min(all_y) - 3200),
+            (max(all_x) + 2200, min(all_y) - 3200),
+            (max(all_x) + 2200, max(all_y) + 2200),
+            (min(all_x) - 2200, max(all_y) + 2200),
         ],
         num_floors=eff_floors,
+        north_angle_deg=north_angle_deg,
+        has_stilt_parking=has_stilt_podium,
     )
+
+    pre_columns: dict[str, ColumnNode] = {}
+    if columns_mm:
+        all_fls = sorted(lv.floor_index for lv in levels.values()) or [0]
+        z_top_all = max((lv.z_top_mm for lv in levels.values()), default=3150)
+        for c_i, (cx, cy, cw, cd) in enumerate(columns_mm, start=1):
+            cid = f"col_cad_{c_i}"
+            pre_columns[cid] = ColumnNode(
+                col_id=cid,
+                semantic_slug=cid,
+                x_mm=cx,
+                y_mm=cy,
+                width_mm=max(230, cw),
+                depth_mm=max(230, cd),
+                z_min_mm=0,
+                z_max_mm=z_top_all,
+                floors=all_fls,
+            )
+
     bim = RealizedBIM(
         levels=levels,
         spaces=all_spaces,
         vertices=all_verts,
         walls=all_walls,
         openings=all_ops,
+        columns=pre_columns,
         semantic_to_uuid=reg.export_map(),
         scale_calibrated=scale_calibrated,
         source_origin=source_origin,
@@ -897,8 +1815,13 @@ async def ingest_architectural_file(
             pages_sel = [p for p in pages_sel if 0 <= p < n_pages] or [0]
 
             all_pdf_rooms: list[dict[str, Any]] = []
+            pdf_door_pts: list[tuple[int, int, int]] = []
+            pdf_win_pts: list[tuple[int, int, int]] = []
+            pdf_cols: list[tuple[int, int, int, int]] = []
+            pdf_north_deg = 0.0
             theme_id = "warm_modern"
             vector_pages = 0
+            all_ocr_txt = ""
             resolved_vis = resolve_target_for_role(workspace_dir, "vision_analyst")
             store_pdf = load_llm_settings(workspace_dir)
             prof_pdf = resolved_vis[0] if resolved_vis else store_pdf.profiles.get(store_pdf.active_profile_id)
@@ -906,13 +1829,14 @@ async def ingest_architectural_file(
 
             for fl_i, p_idx in enumerate(pages_sel):
                 page = pdf_doc[p_idx]
-                vec_rooms = _extract_vector_pdf_page(
+                vec_res = _extract_vector_pdf_page(
                     page,
                     width_m=width_m,
                     depth_m=depth_m,
                     floor_index=fl_i,
                     auto_scale=not scale_ok,
                 )
+                vec_rooms = list(vec_res.get("rooms", []))
                 max_vec_area_sqm = (
                     max((Polygon(r["polygon_mm"]).area / 1_000_000.0 for r in vec_rooms if r.get("polygon_mm")), default=0.0)
                     if vec_rooms
@@ -920,23 +1844,21 @@ async def ingest_architectural_file(
                 )
                 ocr_txt = ""
                 with contextlib.suppress(Exception):
-                    ocr_txt = page.get_textpage().get_text_bounded()[:2200]
+                    ocr_txt = page.get_textpage().get_text_bounded()[:3000]
+                if fl_i == 0:
+                    all_ocr_txt = ocr_txt
                 ocr_room_mentions = len(
                     re.findall(r"\b(?:bedroom|kitchen|living|toilet|bath|balcony|passage|dining|study|stair)\b", ocr_txt, re.IGNORECASE)
                 )
 
-                pg_png: bytes | None = None
-                needs_vlm_fusion = (
-                    not vec_rooms
-                    or (
-                        has_vlm_pdf
-                        and (
-                            len(vec_rooms) < 4
-                            or max_vec_area_sqm > 90.0
-                            or ocr_room_mentions >= max(8, len(vec_rooms) + 4)
-                        )
-                    )
+                has_crisp_vec = (
+                    len(vec_rooms) >= 4
+                    and max_vec_area_sqm <= 90.0
+                    and (ocr_room_mentions == 0 or len(vec_rooms) >= max(4, int(ocr_room_mentions * 0.65)))
                 )
+
+                pg_png: bytes | None = None
+                needs_vlm_fusion = not vec_rooms or (has_vlm_pdf and not has_crisp_vec)
                 if needs_vlm_fusion:
                     pil_page = page.render(scale=2.5).to_pil()
                     pbuf = io.BytesIO()
@@ -956,7 +1878,7 @@ async def ingest_architectural_file(
                                 workspace_dir,
                                 system_prompt=VISION_FLOORPLAN_PROMPT,
                                 user_prompt=(
-                                    f"Reverse-engineer architectural rooms/zones, stairs, balconies, bathrooms & scale from PDF page {p_idx + 1} of '{filename}'.{ocr_note}"
+                                    f"Reverse-engineer ALL architectural rooms, stairs, passages, balconies, toilets, compass & scale from PDF page {p_idx + 1} of '{filename}'.{ocr_note}"
                                 ),
                                 image_b64=base64.b64encode(pg_png).decode("ascii"),
                                 role_id="vision_analyst",
@@ -980,18 +1902,30 @@ async def ingest_architectural_file(
                                     if 5.0 <= d_est <= 120.0:
                                         depth_m = d_est
                                     scale_ok = scale_ok or (6.0 <= w_est <= 120.0)
+                                    if not vec_res.get("compass_found") and vout.get("compass_north_direction"):
+                                        pdf_north_deg = _compass_dir_to_north_deg(str(vout["compass_north_direction"]))
                             tid_v = str(vout.get("theme_id", theme_id))
                             if tid_v in THEME_PRESETS:
                                 theme_id = tid_v
                     except Exception as exc:  # noqa: BLE001
                         warns.append(f"PDF VLM fallback ({exc})")
 
-                if vlm_rooms and (not vec_rooms or max_vec_area_sqm > 90.0 or len(vlm_rooms) > len(vec_rooms)):
-                    all_pdf_rooms.extend(vlm_rooms)
-                    warns.append(f"Extracted {len(vlm_rooms)} semantic rooms from PDF page {p_idx + 1} via Vision + OCR fusion.")
-                elif vec_rooms:
+                if vec_rooms and (has_crisp_vec or not vlm_rooms):
                     all_pdf_rooms.extend(vec_rooms)
                     vector_pages += 1
+                    if fl_i == 0:
+                        pdf_door_pts = list(vec_res.get("door_pts_mm", []))
+                        pdf_win_pts = list(vec_res.get("win_pts_mm", []))
+                        pdf_cols = list(vec_res.get("columns_mm", []))
+                        if vec_res.get("compass_found"):
+                            pdf_north_deg = float(vec_res.get("north_angle_deg", 0.0))
+                        if vec_res.get("scale_calibrated"):
+                            width_m = float(vec_res.get("width_m", width_m))
+                            depth_m = float(vec_res.get("depth_m", depth_m))
+                            scale_ok = True
+                elif vlm_rooms:
+                    all_pdf_rooms.extend(vlm_rooms)
+                    warns.append(f"Extracted {len(vlm_rooms)} semantic rooms from PDF page {p_idx + 1} via Vision + OCR fusion.")
                 elif pg_png is not None:
                     pg_rooms, _pg_kind, pg_theme, _pg_ext_theme, pg_warns = _extract_true_cv_plan_from_image(
                         pg_png, width_m=width_m, depth_m=depth_m, floor_index_override=fl_i
@@ -1002,7 +1936,10 @@ async def ingest_architectural_file(
 
             if vector_pages:
                 warns.append(f"Extracted vector CAD geometry from {vector_pages}/{len(pages_sel)} PDF page(s) (total {n_pages} page(s)).")
+            if scale_ok:
+                warns = [w for w in warns if "Scale defaulted to 14.0m" not in w]
 
+            target_fl = _infer_single_sheet_target_floor(filename, all_ocr_txt) if len(pages_sel) == 1 else 0
             bim, site = _compile_normalized_rooms(
                 all_pdf_rooms,
                 width_m=width_m,
@@ -1011,6 +1948,12 @@ async def ingest_architectural_file(
                 theme_id=theme_id,
                 source_origin="pdf_drawing",
                 scale_calibrated=scale_ok,
+                door_pts_mm=pdf_door_pts,
+                win_pts_mm=pdf_win_pts,
+                columns_mm=pdf_cols,
+                north_angle_deg=pdf_north_deg,
+                target_floor_override=target_fl if len(pages_sel) == 1 else None,
+                notes_out=warns,
             )
             return IngestOutcome(
                 ok=True,
@@ -1034,6 +1977,8 @@ async def ingest_architectural_file(
         extracted_theme: ArchitecturalTheme | None = None
         num_floors = 1
         source_kind = base_kind
+        img_north_deg = 0.0
+        img_floor_lbl = ""
 
         if vision_analyst is not None:
             try:
@@ -1049,6 +1994,8 @@ async def ingest_architectural_file(
                     if tid_v in THEME_PRESETS:
                         theme_id = tid_v
                     source_kind = str(vout.get("input_type", base_kind))
+                    img_north_deg = _compass_dir_to_north_deg(str(vout.get("compass_north_direction", "")))
+                    img_floor_lbl = str(vout.get("floor_label", ""))
             except Exception as exc:  # noqa: BLE001
                 warns.append(f"vision_analyst hook fallback ({exc})")
 
@@ -1062,7 +2009,7 @@ async def ingest_architectural_file(
                     vout = await invoke_llm_json(
                         workspace_dir,
                         system_prompt=VISION_FLOORPLAN_PROMPT,
-                        user_prompt=f"Reverse-engineer architectural layout/style from '{filename}'.",
+                        user_prompt=f"Reverse-engineer architectural layout, stairs, passages, compass & style from '{filename}'.",
                         image_b64=base64.b64encode(clean_png).decode("ascii"),
                         role_id="vision_analyst",
                     )
@@ -1078,6 +2025,8 @@ async def ingest_architectural_file(
                     if tid_v in THEME_PRESETS:
                         theme_id = tid_v
                     source_kind = str(vout.get("input_type", base_kind))
+                    img_north_deg = _compass_dir_to_north_deg(str(vout.get("compass_north_direction", "")))
+                    img_floor_lbl = str(vout.get("floor_label", ""))
                 except Exception as exc:  # noqa: BLE001
                     warns.append(f"Vision VLM fallback ({exc})")
 
@@ -1091,6 +2040,24 @@ async def ingest_architectural_file(
             extracted_theme = cv_ext_theme
             warns.extend(cv_warns)
 
+        img_door_pts: list[tuple[int, int, int]] = []
+        img_win_pts: list[tuple[int, int, int]] = []
+        img_cols: list[tuple[int, int, int, int]] = []
+        if rooms and source_kind == "floorplan_2d" and all("x_norm" in r for r in rooms if isinstance(r, dict)):
+            cad_png_res = _extract_cad_png_with_vlm_fusion(
+                clean_png, width_m=width_m, depth_m=depth_m, vlm_rooms=rooms
+            )
+            if cad_png_res is not None:
+                rooms = list(cad_png_res["rooms"])
+                img_cols = list(cad_png_res.get("columns_mm", []))
+                width_m = float(cad_png_res.get("width_m", width_m))
+                depth_m = float(cad_png_res.get("depth_m", depth_m))
+                scale_ok = scale_ok or bool(cad_png_res.get("scale_calibrated", False))
+                warns.append(f"Refined PNG floorplan via pixel CAD watershed + Vision fusion ({len(rooms)} rooms).")
+
+        img_target_fl = _infer_single_sheet_target_floor(filename, img_floor_lbl)
+        if scale_ok:
+            warns = [w for w in warns if "Scale defaulted to 14.0m" not in w]
         bim, site = _compile_normalized_rooms(
             rooms,
             width_m=width_m,
@@ -1100,6 +2067,12 @@ async def ingest_architectural_file(
             extracted_theme=extracted_theme,
             source_origin=source_kind,
             scale_calibrated=scale_ok,
+            door_pts_mm=img_door_pts,
+            win_pts_mm=img_win_pts,
+            columns_mm=img_cols,
+            north_angle_deg=img_north_deg,
+            target_floor_override=img_target_fl,
+            notes_out=warns,
         )
         return IngestOutcome(
             ok=True,

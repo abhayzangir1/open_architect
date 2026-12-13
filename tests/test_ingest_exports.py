@@ -22,7 +22,7 @@ from aec_core.ir import (
     SiteSpec,
 )
 from aec_core.ir.architectural_enricher import populate_interiors_and_shell
-from aec_core.ir.arrangement_dcel import compile_arrangement_level
+from aec_core.ir.arrangement_dcel import compile_arrangement_level, verify_level_connectivity
 from aec_core.ir.semantic_registry import SemanticSlugRegistry
 from aec_geometry_worker import (
     GeometryWorkerClient,
@@ -42,6 +42,7 @@ from aec_ingest import (
     parse_plot_polygon_from_dxf_bytes,
 )
 from aec_ingest.unified_ingest import _infer_room_type
+from aec_verifiers import verify_clearance_raycast
 from PIL import Image, ImageDraw
 from pypdf import PdfReader
 from reportlab.pdfgen import canvas as rl_canvas
@@ -479,3 +480,158 @@ async def test_som_rasterizer_glyphs_balcony_inference_and_compact_yflip_ingest(
     cy_balc = Polygon(balc.polygon_mm).centroid.y
     cy_liv = Polygon(liv.polygon_mm).centroid.y
     assert cy_balc > cy_liv, f"Top-down y_norm=0.10 was not flipped to higher CAD Y ({cy_balc} <= {cy_liv})"
+
+
+@pytest.mark.asyncio
+async def test_pdf_cad_second_floor_stilt_compass_stairs_and_ctb_filter(tmp_path: Path):
+    """Upper-floor vector CAD PDF must synthesize L0 Stilt + L1 + L2, extract 2 stair cores, detect rotated compass N, and ignore orange CAD furniture."""
+    ws = tmp_path / "pdf_cad_ws"
+    ws.mkdir(parents=True, exist_ok=True)
+
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=(842, 595))
+    # Sheet title + rotated compass rose pointing North left (S right -> N left = 270 deg)
+    c.setFillColorRGB(0, 0, 0)
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(300, 560, "PROPOSED SECOND FLOOR PLAN")
+    c.setFont("Helvetica", 8)
+    c.drawString(55, 535, "N")
+    c.drawString(95, 535, "S")
+    c.drawString(75, 555, "E")
+    c.drawString(75, 515, "W")
+
+    # Main orthogonal building envelope (x: 100..700, y: 120..440 -> 600pt wide)
+    c.setStrokeColorRGB(0, 0, 0)
+    c.setLineWidth(2.2)
+    # Outer rectangle + interior walls with narrow doorway gaps (< 24pt)
+    c.rect(100, 120, 600, 320, stroke=1, fill=0)
+    # Stair left (x=100..170, y=120..260), Stair right (x=630..700, y=120..260)
+    c.line(170, 120, 170, 240)
+    c.line(100, 260, 170, 260)
+    c.line(630, 120, 630, 240)
+    c.line(630, 260, 700, 260)
+    # Top row partitions: Bedroom (100..320), Kitchen (320..490), Living (490..700) on y=260..440
+    c.line(100, 260, 290, 260)
+    c.line(310, 260, 630, 260)
+    c.line(320, 280, 320, 440)
+    c.line(490, 280, 490, 440)
+
+    # Steel-blue parallel stair treads inside both stair bays (74, 112, 149)
+    c.setStrokeColorRGB(74 / 255.0, 112 / 255.0, 149 / 255.0)
+    c.setLineWidth(1.2)
+    for sy in range(135, 250, 10):
+        c.line(108, sy, 162, sy)
+        c.line(638, sy, 692, sy)
+
+    # Red filled corner columns (205, 32, 39)
+    c.setFillColorRGB(205 / 255.0, 32 / 255.0, 39 / 255.0)
+    for cx, cy in ((100, 120), (165, 255), (630, 255), (690, 430)):
+        c.rect(cx, cy, 10, 10, stroke=0, fill=1)
+
+    # Orange CAD furniture inside Living & Bedroom (MUST be ignored by wall polygonization)
+    c.setStrokeColorRGB(221 / 255.0, 110 / 255.0, 0.0)
+    c.setLineWidth(1.0)
+    c.rect(520, 310, 130, 90, stroke=1, fill=0)
+    c.rect(130, 300, 140, 100, stroke=1, fill=0)
+
+    # Neutral grey wardrobe hatch lines inside Bedroom (MUST be ignored)
+    c.setStrokeColorRGB(84 / 255.0, 84 / 255.0, 84 / 255.0)
+    c.rect(105, 410, 80, 24, stroke=1, fill=0)
+
+    c.setFillColorRGB(0, 0, 0)
+    c.setFont("Helvetica", 9)
+    c.drawString(160, 350, 'BEDROOM 14\'-0" X 12\'-0"')
+    c.drawString(360, 350, 'KITCHEN 10\'-0" X 12\'-0"')
+    c.drawString(545, 350, 'LIVING 14\'-0" X 12\'-0"')
+    c.drawString(350, 185, 'PASSAGE 16\'-0" X 8\'-0"')
+    c.save()
+
+    out = await ingest_architectural_file(
+        filename="client_second_floor_opt4.pdf",
+        raw_bytes=buf.getvalue(),
+        workspace_dir=ws,
+    )
+    assert out.ok is True
+    assert out.source_kind == "pdf_drawing"
+    assert out.scale_calibrated is True
+    assert list(out.bim.levels.keys()) == ["L0", "L1", "L2"]
+    assert out.site.has_stilt_parking is True
+    assert 260.0 <= out.site.north_angle_deg <= 280.0
+    assert len(out.bim.cores) == 2
+    assert len(out.bim.slab_voids) == 4
+    assert len(out.bim.columns) >= 4
+    l2_spaces = {k: v for k, v in out.bim.spaces.items() if v.level_id == "L2"}
+    l2_walls = {k: v for k, v in out.bim.walls.items() if v.level_id == "L2"}
+    l2_openings = {k: v for k, v in out.bim.openings.items() if v.wall_id in l2_walls}
+    conn_ok, disc = verify_level_connectivity(l2_spaces, l2_walls, l2_openings)
+    assert conn_ok, f"Disconnected L2 rooms after PDF CAD ingest: {disc}"
+
+
+@pytest.mark.asyncio
+async def test_cad_png_vlm_fusion_watershed_stairs_and_unlabeled_pocket(tmp_path: Path):
+    """White-paper CAD PNG + VLM hook must fuse watershed walls, retain unlabeled adjacent pockets, isolate steel-blue stair treads, and synthesize Stilt+2."""
+    ws = tmp_path / "png_cad_ws"
+    ws.mkdir(parents=True, exist_ok=True)
+
+    im = Image.new("RGB", (1200, 760), (255, 255, 255))
+    dr = ImageDraw.Draw(im)
+    # Outer enclosure & interior walls (with a 35px doorway gap)
+    dr.rectangle([120, 120, 1080, 620], outline=(10, 10, 10), width=6)
+    dr.line([(480, 120), (480, 330)], fill=(10, 10, 10), width=6)
+    dr.line([(480, 370), (480, 620)], fill=(10, 10, 10), width=6)
+    dr.line([(780, 120), (780, 330)], fill=(10, 10, 10), width=6)
+    dr.line([(780, 370), (780, 620)], fill=(10, 10, 10), width=6)
+    # Lower split: unlabeled Toilet pocket (780..1080, 420..620) & Staircase (930..1080, 120..420)
+    dr.line([(120, 400), (440, 400)], fill=(10, 10, 10), width=6)
+    dr.line([(480, 400), (740, 400)], fill=(10, 10, 10), width=6)
+    dr.line([(780, 420), (900, 420)], fill=(10, 10, 10), width=6)
+    dr.line([(930, 120), (930, 420)], fill=(10, 10, 10), width=6)
+    # Staircase steel-blue parallel treads inside (930..1080, 120..420)
+    for ty in range(145, 395, 16):
+        dr.line([(945, ty), (1065, ty)], fill=(74, 112, 149), width=3)
+    # Pure blue fixture symbol inside Living room (0,0,255 -> must NOT become fake staircase)
+    dr.rectangle([530, 170, 650, 260], outline=(0, 0, 255), width=4)
+    # Orange CAD furniture inside Bedroom (must NOT split pocket)
+    dr.rectangle([170, 160, 360, 320], outline=(221, 110, 0), width=3)
+    # Solid red structural columns
+    for cx, cy in ((120, 120), (474, 120), (774, 120), (1068, 608)):
+        dr.rectangle([cx, cy, cx + 14, cy + 14], fill=(205, 32, 39))
+
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+
+    def _cad_vlm(_png: bytes, filename: str = "") -> dict:
+        return {
+            "input_type": "floorplan_2d",
+            "floor_label": "Second Floor",
+            "compass_north_direction": "left",
+            "width_m": 18.0,
+            "depth_m": 11.0,
+            "num_floors": 1,
+            "rooms": [
+                {"space_id": "r1", "label": 'BEDROOM 12\'-0" X 10\'-0"', "x_norm": 0.15, "y_norm": 0.25, "w_norm": 0.20, "h_norm": 0.20},
+                {"space_id": "r2", "label": 'LIVING 14\'-0" X 10\'-0"', "x_norm": 0.45, "y_norm": 0.25, "w_norm": 0.18, "h_norm": 0.20},
+                {"space_id": "r3", "label": 'KITCHEN 10\'-0" X 9\'-0"', "x_norm": 0.15, "y_norm": 0.65, "w_norm": 0.20, "h_norm": 0.18},
+                {"space_id": "r4", "label": 'DINING 12\'-0" X 9\'-0"', "x_norm": 0.45, "y_norm": 0.65, "w_norm": 0.18, "h_norm": 0.18},
+                {"space_id": "r5", "label": 'BEDROOM 10\'-0" X 9\'-0"', "x_norm": 0.67, "y_norm": 0.25, "w_norm": 0.08, "h_norm": 0.20},
+            ],
+        }
+
+    out = await ingest_architectural_file(
+        filename="client_second_floor_cad.png",
+        raw_bytes=buf.getvalue(),
+        workspace_dir=ws,
+        vision_analyst=_cad_vlm,
+    )
+    assert out.ok is True
+    assert any("pixel CAD watershed + Vision fusion" in w for w in out.warnings)
+    assert list(out.bim.levels.keys()) == ["L0", "L1", "L2"]
+    assert out.site.has_stilt_parking is True
+    assert out.site.north_angle_deg == pytest.approx(270.0)
+    # Exactly 1 true staircase core (pure-blue fixture in Living ignored) + unlabeled toilet pocket retained (>= 7 spaces per floor)
+    assert len(out.bim.cores) == 1
+    assert len(out.bim.slab_voids) == 2
+    assert len(out.bim.columns) >= 4
+    l2_spaces = [sp for sp in out.bim.spaces.values() if sp.level_id == "L2"]
+    assert len(l2_spaces) >= 7
+    assert verify_clearance_raycast(out.bim).passed is True

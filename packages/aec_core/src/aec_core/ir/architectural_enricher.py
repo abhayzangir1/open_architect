@@ -31,6 +31,7 @@ from aec_core.ir.schema import (
     RoomRationale,
     SiteSpec,
     SlabVoid,
+    SpaceVolume,
     StairKind,
     seed_room_interiors_from_bim,
     sync_exterior_spec_from_theme,
@@ -425,7 +426,7 @@ def enrich_openings_and_windows(
                 block_id = "V_BATH_600"
 
             spec = OPENING_BLOCKS[block_id]
-            if wlen < spec.width_mm + 200:
+            if wlen < spec.width_mm + 120:
                 continue
 
             oid = f"win_{sp.level_id}_{sid}_{len(bim.openings) + 1}"
@@ -570,8 +571,8 @@ def populate_interiors_and_shell(
         if sp.room_type == "ots" and len(sp.polygon_mm) >= 3
     ]
 
-    # 1. Dynamic Multi-Floor Staircase Core (computed from floor_to_floor_mm & NBC/IRC/IBC limits!)
-    stair_box_l0: Polygon | None = None
+    # 1. Dynamic Multi-Floor Staircase Core(s) (computed from floor_to_floor_mm & NBC/IRC/IBC limits!)
+    stair_boxes_all: list[Polygon] = []
     stair_obstacles_by_lv: dict[str, list[Polygon]] = {}
     if len(bim.levels) >= 2 and all_polys:
         l0 = levels_sorted[0]
@@ -586,25 +587,40 @@ def populate_interiors_and_shell(
             else (flight_w_mm + 100)
         )
 
-        stair_space = next(
-            (sp for sp in bim.spaces.values() if sp.room_type == "staircase" and sp.level_id == "L0"),
-            None,
-        )
-        if stair_space is not None:
-            sp_poly = Polygon(stair_space.polygon_mm)
+        def _fit_stair_in_space(sp_obj: SpaceVolume) -> tuple[int, int, int, int]:
+            sp_poly = Polygon(sp_obj.polygon_mm)
             min_x, min_y, max_x, max_y = [round(v) for v in sp_poly.bounds]
-            st_x, st_y = (min_x + max_x) // 2, (min_y + max_y) // 2
+            cx, cy = (min_x + max_x) // 2, (min_y + max_y) // 2
             span_x = max_x - min_x
             span_y = max_y - min_y
-            # Align stair run with longer axis only when across-flight dimension still satisfies min_across_w
             if span_x > span_y and req_l > req_w and span_y >= min_across_w:
                 tgt_w, tgt_l = req_l, req_w
-                st_w = max(min_across_w, min(tgt_w, max(min_across_w, span_x - 100)))
-                st_l = max(min_across_w, min(tgt_l, max(min_across_w, span_y - 100)))
+                w_out = max(min_across_w, min(tgt_w, max(min_across_w, span_x - 100)))
+                l_out = max(min_across_w, min(tgt_l, max(min_across_w, span_y - 100)))
             else:
                 tgt_w, tgt_l = req_w, req_l
-                st_w = max(min_across_w, min(tgt_w, max(min_across_w, span_x - 100)))
-                st_l = min(tgt_l, max(1200, span_y - 100))
+                w_out = max(min_across_w, min(tgt_w, max(min_across_w, span_x - 100)))
+                l_out = min(tgt_l, max(1200, span_y - 100))
+            return cx, cy, w_out, l_out
+
+        explicit_stair_spaces: list[SpaceVolume] = []
+        seen_stair_xy: list[tuple[int, int]] = []
+        for sp_cand in sorted(bim.spaces.values(), key=lambda s: (s.floor_index, s.space_id)):
+            if sp_cand.room_type != "staircase" or len(sp_cand.polygon_mm) < 3:
+                continue
+            b_sp = Polygon(sp_cand.polygon_mm).bounds
+            scx, scy = round((b_sp[0] + b_sp[2]) * 0.5), round((b_sp[1] + b_sp[3]) * 0.5)
+            if any(math.hypot(scx - px, scy - py) < 1200.0 for px, py in seen_stair_xy):
+                continue
+            seen_stair_xy.append((scx, scy))
+            explicit_stair_spaces.append(sp_cand)
+
+        core_defs: list[tuple[str, int, int, int, int]] = []
+        if explicit_stair_spaces:
+            for idx_st, sp_st in enumerate(explicit_stair_spaces):
+                cid = "stair_main" if idx_st == 0 else f"stair_{idx_st + 1}"
+                st_x, st_y, st_w, st_l = _fit_stair_in_space(sp_st)
+                core_defs.append((cid, st_x, st_y, st_w, st_l))
         else:
             l0_swings = list(swings_by_lv.get("L0", []))
             upper_swings: list[Polygon] = [
@@ -683,30 +699,34 @@ def populate_interiors_and_shell(
                 st_w = max(min_across_w, min(req_w, int((bx1 - bx0) * 0.55)))
                 st_l = min(req_l, max(1800, int((by1 - _by0) * 0.45)))
                 st_x, st_y = int((bx0 + bx1) * 0.5), int(by1 - st_l * 0.5 - 150)
+            core_defs.append(("stair_main", st_x, st_y, st_w, st_l))
 
-        bim.cores = {
-            "stair_main": CoreAssembly(
-                core_id="stair_main",
+        all_lv_floors = sorted(lv.floor_index for lv in bim.levels.values())
+        bim.cores = {}
+        for cid, st_x, st_y, st_w, st_l in core_defs:
+            bim.cores[cid] = CoreAssembly(
+                core_id=cid,
                 kind="stair",
                 stair_kind=stair_kind,
                 x_mm=st_x,
                 y_mm=st_y,
                 width_mm=st_w,
                 length_mm=st_l,
-                floors=sorted(lv.floor_index for lv in bim.levels.values()),
+                floors=all_lv_floors,
                 riser_mm=int(st_params["riser_mm"]),
                 tread_mm=int(st_params["tread_mm"]),
                 num_risers=int(st_params["num_risers"]),
             )
-        }
-        stair_box_l0 = box(
-            st_x - st_w * 0.5 - 120,
-            st_y - st_l * 0.5 - 120,
-            st_x + st_w * 0.5 + 120,
-            st_y + st_l * 0.5 + 120,
-        )
-        # Ensure no door swing on L0 or any stair-connected level clashes with stair_box_l0
-        stair_floors = set(bim.cores["stair_main"].floors or [0])
+            stair_boxes_all.append(
+                box(
+                    st_x - st_w * 0.5 - 120,
+                    st_y - st_l * 0.5 - 120,
+                    st_x + st_w * 0.5 + 120,
+                    st_y + st_l * 0.5 + 120,
+                )
+            )
+        # Ensure no door swing on any stair-connected level clashes with any stair core
+        stair_floors = set(all_lv_floors or [0])
         lv_floor_map = {lv.level_id: lv.floor_index for lv in bim.levels.values()}
         lv_spaces_polys: dict[str, list[Polygon]] = {}
         lv_wall_lines: dict[str, dict[str, LineString]] = {}
@@ -737,15 +757,18 @@ def populate_interiors_and_shell(
                 continue
             vmap = bim.vertices.get(w.level_id, {})
             arc_cur = _door_arc_polygon(op, w, vmap, op.swing_sign)
-            if arc_cur is None or not arc_cur.intersects(stair_box_l0):
+            if arc_cur is None:
                 continue
-            cur_ov = arc_cur.intersection(stair_box_l0).area
+            hit_sb = next((sb for sb in stair_boxes_all if arc_cur.intersects(sb)), None)
+            if hit_sb is None:
+                continue
+            cur_ov = arc_cur.intersection(hit_sb).area
             if cur_ov <= 100.0:
                 continue
             arc_flip = _door_arc_polygon(op, w, vmap, -op.swing_sign)
             if arc_flip is None:
                 continue
-            flip_ov = arc_flip.intersection(stair_box_l0).area
+            flip_ov = arc_flip.intersection(hit_sb).area
             if flip_ov >= cur_ov:
                 continue
             room_polys = lv_spaces_polys.get(w.level_id, [])
@@ -781,20 +804,22 @@ def populate_interiors_and_shell(
             swings_by_lv, door_pts_by_lv = _collect_door_swings_and_lines(bim)
 
         for lv in levels_sorted:
-            stair_obstacles_by_lv.setdefault(lv.level_id, []).append(stair_box_l0)
+            for sb in stair_boxes_all:
+                stair_obstacles_by_lv.setdefault(lv.level_id, []).append(sb)
             if lv.floor_index > 0:
-                vid = f"void_stair_{lv.level_id}"
-                bim.slab_voids[vid] = SlabVoid(
-                    void_id=vid,
-                    level_id=lv.level_id,
-                    polygon_mm=[
-                        (st_x - st_w // 2, st_y - st_l // 2),
-                        (st_x + st_w // 2, st_y - st_l // 2),
-                        (st_x + st_w // 2, st_y + st_l // 2),
-                        (st_x - st_w // 2, st_y + st_l // 2),
-                    ],
-                    reason="stairwell",
-                )
+                for cid, st_x, st_y, st_w, st_l in core_defs:
+                    vid = f"void_stair_{lv.level_id}" if cid == "stair_main" else f"void_{cid}_{lv.level_id}"
+                    bim.slab_voids[vid] = SlabVoid(
+                        void_id=vid,
+                        level_id=lv.level_id,
+                        polygon_mm=[
+                            (st_x - st_w // 2, st_y - st_l // 2),
+                            (st_x + st_w // 2, st_y - st_l // 2),
+                            (st_x + st_w // 2, st_y + st_l // 2),
+                            (st_x - st_w // 2, st_y + st_l // 2),
+                        ],
+                        reason="stairwell",
+                    )
 
     # 2. Structural Columns at outer corners & junctions, clear of doors & stairwells
     cols: dict[str, ColumnNode] = {}
@@ -805,27 +830,67 @@ def populate_interiors_and_shell(
     min_col_sep = 2400
 
     support_lookup = ColumnSupportLookup(bim)
+    pre_cols = list(bim.columns.values())
 
-    def _clears_doors_and_swings(cx_mm: int, cy_mm: int) -> bool:
+    def _clears_doors_and_swings(cx_mm: int, cy_mm: int, cw_mm: int = col_dim, cd_mm: int = col_dim) -> bool:
         if any(math.hypot(cx_mm - dx, cy_mm - dy) < 660 for dx, dy in all_door_pts):
             return False
         cbox = box(
-            cx_mm - col_dim * 0.5,
-            cy_mm - col_dim * 0.5,
-            cx_mm + col_dim * 0.5,
-            cy_mm + col_dim * 0.5,
+            cx_mm - cw_mm * 0.5,
+            cy_mm - cd_mm * 0.5,
+            cx_mm + cw_mm * 0.5,
+            cy_mm + cd_mm * 0.5,
         )
         return not any(sw.buffer(-15.0).intersects(cbox) for sw in all_swings)
 
+    stair_well_cores: list[Polygon] = [
+        box(
+            c.x_mm - max(120.0, c.width_mm * 0.5 - 220.0),
+            c.y_mm - max(120.0, c.length_mm * 0.5 - 220.0),
+            c.x_mm + max(120.0, c.width_mm * 0.5 - 220.0),
+            c.y_mm + max(120.0, c.length_mm * 0.5 - 220.0),
+        )
+        for c in bim.cores.values()
+        if c.kind == "stair"
+    ]
+
+    def _clears_stairs(cx_mm: int, cy_mm: int) -> bool:
+        cbox = box(cx_mm - 150, cy_mm - 150, cx_mm + 150, cy_mm + 150)
+        return not any(sb.intersects(cbox) for sb in stair_well_cores)
+
+    # Preserve explicitly extracted CAD/BIM structural columns first
+    for pc in pre_cols:
+        if any(math.hypot(pc.x_mm - px, pc.y_mm - py) < 600 for px, py in placed_pts):
+            continue
+        pw = max(col_dim, int(pc.width_mm))
+        pd = max(col_dim, int(pc.depth_mm))
+        if any(math.hypot(pc.x_mm - dx, pc.y_mm - dy) < 400 for dx, dy in all_door_pts) or not _clears_stairs(pc.x_mm, pc.y_mm):
+            continue
+        placed_pts.append((pc.x_mm, pc.y_mm))
+        col_z_max, col_floors = support_lookup.span_for(pc.x_mm, pc.y_mm)
+        cid = pc.col_id
+        cols[cid] = ColumnNode(
+            col_id=cid,
+            semantic_slug=pc.semantic_slug or cid,
+            x_mm=pc.x_mm,
+            y_mm=pc.y_mm,
+            width_mm=pw,
+            depth_mm=pd,
+            z_min_mm=z_bot_min,
+            z_max_mm=col_z_max,
+            floors=col_floors,
+        )
+
     # Priority 1: L0 outer corners
+    corner_sep = 1600 if pre_cols else 450
     if l0_polys:
         l0_u = unary_union(l0_polys)
         if l0_u.geom_type == "Polygon":
             for cx, cy in list(l0_u.exterior.coords)[:-1]:
                 ix, iy = round(cx), round(cy)
-                if any(math.hypot(ix - px, iy - py) < 450 for px, py in placed_pts):
+                if any(math.hypot(ix - px, iy - py) < corner_sep for px, py in placed_pts):
                     continue
-                if not _clears_doors_and_swings(ix, iy):
+                if not _clears_doors_and_swings(ix, iy) or not _clears_stairs(ix, iy):
                     continue
                 placed_pts.append((ix, iy))
                 col_z_max, col_floors = support_lookup.span_for(ix, iy)
@@ -846,11 +911,7 @@ def populate_interiors_and_shell(
         for v in vmap.values():
             if any((v.x_mm - px) ** 2 + (v.y_mm - py) ** 2 < min_col_sep**2 for px, py in placed_pts):
                 continue
-            if not _clears_doors_and_swings(v.x_mm, v.y_mm):
-                continue
-            if stair_box_l0 is not None and stair_box_l0.buffer(180).contains(
-                box(v.x_mm - 150, v.y_mm - 150, v.x_mm + 150, v.y_mm + 150)
-            ):
+            if not _clears_doors_and_swings(v.x_mm, v.y_mm) or not _clears_stairs(v.x_mm, v.y_mm):
                 continue
             placed_pts.append((v.x_mm, v.y_mm))
             col_z_max, col_floors = support_lookup.span_for(v.x_mm, v.y_mm)
@@ -924,6 +985,48 @@ def populate_interiors_and_shell(
     bim.lighting = lighting
     bim.mep_runs = mep_runs
     bim.rationales = rationales
+
+    # Flip any door whose 90-degree swing collides with placed tight bathroom/room furniture
+    furn_by_lv: dict[str, list[Polygon]] = {}
+    for f_it in bim.furniture.values():
+        fb = box(
+            f_it.x_mm - f_it.width_mm * 0.5,
+            f_it.y_mm - f_it.depth_mm * 0.5,
+            f_it.x_mm + f_it.width_mm * 0.5,
+            f_it.y_mm + f_it.depth_mm * 0.5,
+        )
+        if abs(f_it.rotation_deg) > 1e-3:
+            fb = affinity.rotate(fb, f_it.rotation_deg, origin=(f_it.x_mm, f_it.y_mm))
+        furn_by_lv.setdefault(f_it.level_id, []).append(fb)
+
+    lv_room_polys_map: dict[str, list[Polygon]] = {}
+    for sp_o in bim.spaces.values():
+        if sp_o.room_type != "ots" and len(sp_o.polygon_mm) >= 3:
+            lv_room_polys_map.setdefault(sp_o.level_id, []).append(Polygon(sp_o.polygon_mm))
+
+    for op in bim.openings.values():
+        if "door" not in op.opening_type or op.opening_type == "sliding_door":
+            continue
+        w_o = bim.walls.get(op.wall_id)
+        if not w_o:
+            continue
+        vmap_o = bim.vertices.get(w_o.level_id, {})
+        arc_cur = _door_arc_polygon(op, w_o, vmap_o, op.swing_sign)
+        if arc_cur is None:
+            continue
+        f_list = furn_by_lv.get(w_o.level_id, [])
+        cur_hit = sum(arc_cur.intersection(fb).area for fb in f_list if arc_cur.buffer(-10.0).intersects(fb))
+        if cur_hit <= 100.0:
+            continue
+        arc_alt = _door_arc_polygon(op, w_o, vmap_o, -op.swing_sign)
+        if arc_alt is None:
+            continue
+        alt_hit = sum(arc_alt.intersection(fb).area for fb in f_list if arc_alt.buffer(-10.0).intersects(fb))
+        alt_stair = any(arc_alt.intersects(sb) for sb in stair_boxes_all) if len(bim.levels) >= 2 else False
+        if alt_hit < cur_hit * 0.25 and not alt_stair and any(
+            rp.buffer(-10.0).contains(arc_alt.centroid) for rp in lv_room_polys_map.get(w_o.level_id, [])
+        ):
+            op.swing_sign = -op.swing_sign
 
     # 4. Straight-Skeleton Roof Assembly + Legacy RoofZone
     if site is not None:

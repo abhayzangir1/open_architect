@@ -127,7 +127,11 @@ _VISION_MODEL_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_CHAT_MODEL_RE = re.compile(
-    r"(embed|rerank|pii|detector|safety|guard|nvclip|starcoder)",
+    r"(embed|rerank|pii|detector|safety|guard|nvclip|starcoder|riva-translate)",
+    re.IGNORECASE,
+)
+_FLAGSHIP_CHAT_RE = re.compile(
+    r"(nemotron-3-ultra|nemotron-3\.5-lightning|llama-3\.3|gpt-4o|gpt-4\.1|claude-(?:sonnet-4|3\.5)|gemini-2\.5)",
     re.IGNORECASE,
 )
 _CHAT_PRIORITY_RE = re.compile(
@@ -137,13 +141,15 @@ _CHAT_PRIORITY_RE = re.compile(
 
 
 def _model_discovery_sort_key(model_id: str) -> tuple[int, str]:
-    """Rank chat/instruct models ahead of non-chat/embedding/guard/pii/legacy completion models."""
+    """Rank flagship reliable chat/instruct models ahead of general chat and non-chat endpoints."""
     if _NON_CHAT_MODEL_RE.search(model_id):
-        tier = 2
-    elif _CHAT_PRIORITY_RE.search(model_id):
+        tier = 3
+    elif _FLAGSHIP_CHAT_RE.search(model_id):
         tier = 0
-    else:
+    elif _CHAT_PRIORITY_RE.search(model_id):
         tier = 1
+    else:
+        tier = 2
     return (tier, model_id.lower())
 
 # ---------------------------------------------------------------------------

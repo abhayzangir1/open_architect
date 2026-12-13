@@ -2268,6 +2268,24 @@ def compile_intent_to_bim(
                 last_err = err_fb
 
         if solved_tuple is None:
+            explicit_pins = {
+                r.room_id: pinned_rects[r.room_id]
+                for r in f_rooms
+                if r.pinned and r.preferred_rect_u is not None and r.room_id in pinned_rects
+            }
+            if len(explicit_pins) < len(pinned_rects):
+                solve_ctx_exp = {**solve_ctx, "pinned_rects": explicit_pins}
+                solved_tuple, err_exp = _solve_floor_attempts(
+                    cur_rooms=f_rooms,
+                    cur_doors=doors,
+                    cur_attempts=attempts + fallback_attempts,
+                    cur_dl=extra_dl,
+                    **solve_ctx_exp,
+                )
+                if err_exp is not None:
+                    last_err = err_exp
+
+        if solved_tuple is None:
             assert last_err is not None
             raise last_err
 

@@ -25,7 +25,7 @@ from aec_core.ir.arrangement_dcel import (
     verify_level_connectivity,
 )
 from aec_core.ir.blocks_registry import FURNITURE_BLOCKS
-from aec_core.ir.schema import CustomBylawParams, SetbackOverride
+from aec_core.ir.schema import ColumnNode, CustomBylawParams, SetbackOverride
 from aec_core.ir.semantic_registry import SemanticSlugRegistry
 from aec_core.packs_loader import NBCRules
 from aec_core.solver import (
@@ -550,3 +550,60 @@ def test_g2_staircase_tower_columns_stop_at_lower_roof_no_sky_protrusion():
         f"Outer columns protruded to L2 height: {[(c.col_id, c.z_max_mm, c.floors) for c in outer_cols]}"
     )
     assert any(c.z_max_mm == l2.z_top_mm and 2 in c.floors for c in tower_cols)
+
+
+def test_multi_staircase_cores_preserve_columns_and_flip_tight_bath_door_swing():
+    """Enricher must preserve all staircase cores, create SlabVoids on upper levels, retain pre-populated CAD columns, and flip door swings colliding with vanity/WC."""
+    reg = SemanticSlugRegistry()
+    l0 = LevelBand(level_id="L0", label="Stilt Parking", floor_index=0, z_base_mm=0, z_top_mm=3150)
+    l1 = LevelBand(level_id="L1", label="First Floor", floor_index=1, z_base_mm=3150, z_top_mm=6300)
+    l2 = LevelBand(level_id="L2", label="Second Floor", floor_index=2, z_base_mm=6300, z_top_mm=9450)
+
+    def _make_level(lv: LevelBand, suff: str):
+        specs = [
+            {"space_id": f"stair_a_{suff}", "label": "Stair Left", "room_type": "staircase", "polygon_mm": [(0, 0), (2200, 0), (2200, 3200), (0, 3200)]},
+            {"space_id": f"bed_{suff}", "label": "Bedroom", "room_type": "bedroom", "polygon_mm": [(2200, 0), (6200, 0), (6200, 3200), (2200, 3200)]},
+            {"space_id": f"bath_{suff}", "label": "Toilet", "room_type": "bathroom", "polygon_mm": [(6200, 0), (7500, 0), (7500, 1800), (6200, 1800)]},
+            {"space_id": f"stair_b_{suff}", "label": "Stair Right", "room_type": "staircase", "polygon_mm": [(7500, 0), (9700, 0), (9700, 3200), (7500, 3200)]},
+        ]
+        doors = [
+            (f"bed_{suff}", f"stair_a_{suff}", "room_door"),
+            (f"bed_{suff}", f"bath_{suff}", "bath_door"),
+            (f"bed_{suff}", f"stair_b_{suff}", "room_door"),
+        ]
+        return compile_arrangement_level(level=lv, space_specs=specs, door_pairs=doors, registry=reg)
+
+    sp0, v0, w0, op0 = _make_level(l0, "f0")
+    sp1, v1, w1, op1 = _make_level(l1, "f1")
+    sp2, v2, w2, op2 = _make_level(l2, "f2")
+    site = SiteSpec(
+        plot_polygon_mm=[(-1500, -1500), (11200, -1500), (11200, 4700), (-1500, 4700)],
+        num_floors=3,
+        has_stilt_parking=True,
+    )
+    pre_col = ColumnNode(
+        col_id="cad_pre_col_1",
+        x_mm=2200,
+        y_mm=0,
+        width_mm=300,
+        depth_mm=300,
+        z_min_mm=0,
+        z_max_mm=9450,
+        floors=[0, 1, 2],
+    )
+    bim = RealizedBIM(
+        levels={"L0": l0, "L1": l1, "L2": l2},
+        spaces={**sp0, **sp1, **sp2},
+        vertices={"L0": v0, "L1": v1, "L2": v2},
+        walls={**w0, **w1, **w2},
+        openings={**op0, **op1, **op2},
+        columns={"cad_pre_col_1": pre_col},
+        theme=ArchitecturalTheme(theme_id="warm_modern", style_name="Warm Modern"),
+    )
+    bim = populate_interiors_and_shell(bim, site, stair_kind="dog_legged")
+
+    assert len(bim.cores) == 2
+    assert "stair_main" in bim.cores and "stair_2" in bim.cores
+    assert len(bim.slab_voids) == 4
+    assert "cad_pre_col_1" in bim.columns
+    assert verify_clearance_raycast(bim).passed is True
