@@ -1050,11 +1050,14 @@ const SceneContent: React.FC<{
     for (const col of Object.values(bim.columns ?? {})) {
       const visible = col.floors.filter((fi) => fi <= maxFloorVisible);
       if (!visible.length) continue;
-      const bot = col.z_min_mm / 1000;
-      const top = Math.min(
-        col.z_max_mm / 1000,
-        Math.max(...sortedLevels.map((l) => l.z_top_mm / 1000))
+      const maxVisTop = Math.max(
+        0.3,
+        ...sortedLevels
+          .filter((l) => l.floor_index <= maxFloorVisible)
+          .map((l) => l.z_top_mm / 1000)
       );
+      const bot = col.z_min_mm / 1000;
+      const top = Math.min(col.z_max_mm / 1000, maxVisTop);
       const h = Math.max(0.3, top - bot);
       opaqueBoxes.push({
         pos: [col.x_mm / 1000, bot + h * 0.5, -(col.y_mm / 1000)],
@@ -1404,7 +1407,11 @@ export const BuildingViewport3D: React.FC<Props> = ({
     [onExportPng]
   );
 
-  const visibleMax = showAllFloors ? Math.max(0, site.num_floors - 1) : activeFloorIndex;
+  const maxBimFloor = useMemo(() => {
+    const indices = Object.values(bim.levels).map((lv) => lv.floor_index);
+    return indices.length > 0 ? Math.max(...indices) : 0;
+  }, [bim.levels]);
+  const visibleMax = showAllFloors ? Math.max(0, site.num_floors - 1, maxBimFloor) : activeFloorIndex;
 
   return (
     <div className="relative w-full h-full bg-slate-950">

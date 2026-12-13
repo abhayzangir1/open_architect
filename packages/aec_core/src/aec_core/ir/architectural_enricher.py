@@ -453,6 +453,45 @@ def enrich_openings_and_windows(
     return bim
 
 
+class ColumnSupportLookup:
+    """Resolve continuous column top elevation and floor indices supported at an (x, y) plan coordinate."""
+
+    def __init__(self, bim: RealizedBIM) -> None:
+        self._levels_sorted = sorted(bim.levels.values(), key=lambda lv: lv.floor_index)
+        self._z_top_max = max((lv.z_top_mm for lv in self._levels_sorted), default=3150)
+        self._lv_by_floor = {lv.floor_index: lv for lv in self._levels_sorted}
+        self._lv_polys_map = {
+            lv.level_id: (
+                lv,
+                [
+                    Polygon(sp.polygon_mm).buffer(320.0)
+                    for sp in bim.spaces.values()
+                    if sp.level_id == lv.level_id and len(sp.polygon_mm) >= 3
+                ],
+            )
+            for lv in self._levels_sorted
+        }
+
+    def span_for(self, cx_mm: int, cy_mm: int, *, min_floor_index: int = 0) -> tuple[int, list[int]]:
+        """Return (z_max_mm, continuous_floors) grounded from floor 0 up to the highest supported slab."""
+        pt = Point(cx_mm, cy_mm)
+        sup_floors = [
+            lv.floor_index
+            for lv, polys in self._lv_polys_map.values()
+            if any(poly.intersects(pt) for poly in polys)
+        ]
+        if not sup_floors:
+            top_floor = max(
+                min_floor_index,
+                self._levels_sorted[0].floor_index if self._levels_sorted else 0,
+            )
+        else:
+            top_floor = max(min_floor_index, max(sup_floors))
+        top_lv = self._lv_by_floor.get(top_floor)
+        top_z = top_lv.z_top_mm if top_lv is not None else self._z_top_max
+        return top_z, list(range(top_floor + 1))
+
+
 def populate_interiors_and_shell(
     bim: RealizedBIM,
     site: SiteSpec | None = None,
@@ -765,6 +804,8 @@ def populate_interiors_and_shell(
     col_dim = max(300, int(nbc.min_rcc_column_mm))
     min_col_sep = 2400
 
+    support_lookup = ColumnSupportLookup(bim)
+
     def _clears_doors_and_swings(cx_mm: int, cy_mm: int) -> bool:
         if any(math.hypot(cx_mm - dx, cy_mm - dy) < 660 for dx, dy in all_door_pts):
             return False
@@ -787,6 +828,7 @@ def populate_interiors_and_shell(
                 if not _clears_doors_and_swings(ix, iy):
                     continue
                 placed_pts.append((ix, iy))
+                col_z_max, col_floors = support_lookup.span_for(ix, iy)
                 cid = f"col_L0_{len(cols) + 1}"
                 cols[cid] = ColumnNode(
                     col_id=cid,
@@ -796,8 +838,8 @@ def populate_interiors_and_shell(
                     width_mm=col_dim,
                     depth_mm=col_dim,
                     z_min_mm=z_bot_min,
-                    z_max_mm=z_top_max,
-                    floors=sorted(lv.floor_index for lv in levels_sorted),
+                    z_max_mm=col_z_max,
+                    floors=col_floors,
                 )
 
     for lv_id, vmap in bim.vertices.items():
@@ -811,6 +853,7 @@ def populate_interiors_and_shell(
             ):
                 continue
             placed_pts.append((v.x_mm, v.y_mm))
+            col_z_max, col_floors = support_lookup.span_for(v.x_mm, v.y_mm)
             cid = f"col_{lv_id}_{len(cols) + 1}"
             cols[cid] = ColumnNode(
                 col_id=cid,
@@ -820,8 +863,8 @@ def populate_interiors_and_shell(
                 width_mm=col_dim,
                 depth_mm=col_dim,
                 z_min_mm=z_bot_min,
-                z_max_mm=z_top_max,
-                floors=sorted(lv.floor_index for lv in levels_sorted),
+                z_max_mm=col_z_max,
+                floors=col_floors,
             )
     bim.columns = cols
 

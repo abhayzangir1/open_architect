@@ -122,7 +122,8 @@ _ULA_NET = ipaddress.ip_network("fc00::/7")
 _METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata", "instance-data", "metadata.azure.com"})
 _VISION_MODEL_RE = re.compile(
     r"(gemini-|gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-5|o1|o3|o4-mini|claude-3|claude-4|"
-    r"qwen.*vl|llava|minicpm-v|pixtral|vision|internvl|moondream|gemma-3|gemma3|mistral-small-3|llama-3\.2-.*vision)",
+    r"qwen.*vl|(?:-vl\b|-vl-|vl-)|omni|cosmos-reason|"
+    r"llava|minicpm-v|pixtral|vision|internvl|moondream|gemma-3|gemma3|mistral-small-3|llama-3\.2-.*vision)",
     re.IGNORECASE,
 )
 _NON_CHAT_MODEL_RE = re.compile(
@@ -130,7 +131,7 @@ _NON_CHAT_MODEL_RE = re.compile(
     re.IGNORECASE,
 )
 _CHAT_PRIORITY_RE = re.compile(
-    r"(instruct|chat|llama-3|gpt-|claude|gemini|qwen|mistral|deepseek|gemma)",
+    r"(nemotron-3|instruct|chat|llama-3|gpt-|claude|gemini|qwen|mistral|deepseek|gemma|kimi|glm)",
     re.IGNORECASE,
 )
 
@@ -1178,6 +1179,35 @@ def _extract_json_block(text: str) -> dict[str, Any]:
     return parsed
 
 
+def _extract_message_text(msg: dict[str, Any] | None) -> str:
+    """Extract assistant text content, falling back to reasoning_content on thinking models."""
+    if not isinstance(msg, dict):
+        return ""
+    raw = msg.get("content")
+    if isinstance(raw, list):
+        txt = "".join(
+            str(part.get("text", ""))
+            for part in raw
+            if isinstance(part, dict) and part.get("type", "text") in ("text", "output_text")
+        ).strip()
+        if txt:
+            return txt
+    elif isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    rc = msg.get("reasoning_content")
+    if isinstance(rc, str) and rc.strip():
+        return rc.strip()
+    return ""
+
+
+def _apply_provider_payload_tuning(payload: dict[str, Any], provider: str, model: str) -> None:
+    """Bound internal thinking tokens on NIM reasoning models so structured JSON & tool calls emit cleanly."""
+    if provider == "nvidia_nim" and any(
+        tok in model.lower() for tok in ("nemotron", "glm", "kimi", "deepseek")
+    ):
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+
+
 def _clamp_temperature(provider: str, model_id: str, temperature: float) -> float:
     low_m = (model_id or "").lower()
     if any(k in low_m for k in ("o1", "o3", "o4", "deepseek-r1")):
@@ -1345,6 +1375,7 @@ async def invoke_llm_json(
                     {"role": "user", "content": user_msg_content},
                 ],
             }
+            _apply_provider_payload_tuning(payload, prof.provider, model)
             if mode == "json_schema" and transpiled_schema is not None:
                 payload["response_format"] = {
                     "type": "json_schema",
@@ -1359,13 +1390,19 @@ async def invoke_llm_json(
                 r = await _pinned_request_with_retry(
                     ep, "POST", rel_chat, headers=headers_oa, json_body=payload, timeout_s=45.0
                 )
+                if r.status_code in (400, 422) and "chat_template_kwargs" in payload:
+                    payload.pop("chat_template_kwargs", None)
+                    r = await _pinned_request_with_retry(
+                        ep, "POST", rel_chat, headers=headers_oa, json_body=payload, timeout_s=45.0
+                    )
                 if r.status_code in (400, 422) and mode != modes[-1]:
                     next_mode = modes[modes.index(mode) + 1]
                     _CAPABILITY_DOWNGRADE[(prof.profile_id, model)] = next_mode
                     continue
                 r.raise_for_status()
                 choices = r.json().get("choices", [])
-                msg_txt = str(choices[0]["message"]["content"]) if choices else "{}"
+                msg_obj = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
+                msg_txt = _extract_message_text(msg_obj) or "{}"
                 parsed = _extract_json_block(msg_txt)
                 _CAPABILITY_DOWNGRADE[(prof.profile_id, model)] = mode
                 return parsed
@@ -1538,17 +1575,22 @@ async def _run_json_tool_dispatch_loop(
             "max_tokens": eff_max_tokens,
             "messages": oa_msgs,
         }
+        _apply_provider_payload_tuning(payload, prof.provider, model)
         if use_json_object:
             payload["response_format"] = {"type": "json_object"}
         async with sem:
             r = await _pinned_request_with_retry(ep, "POST", rel_chat, headers=headers_oa, json_body=payload, timeout_s=45.0)
+            if r.status_code in (400, 422) and "chat_template_kwargs" in payload:
+                payload.pop("chat_template_kwargs", None)
+                r = await _pinned_request_with_retry(ep, "POST", rel_chat, headers=headers_oa, json_body=payload, timeout_s=45.0)
             if r.status_code in (400, 422) and use_json_object:
                 use_json_object = False
                 payload.pop("response_format", None)
                 r = await _pinned_request_with_retry(ep, "POST", rel_chat, headers=headers_oa, json_body=payload, timeout_s=45.0)
         r.raise_for_status()
         choices = r.json().get("choices", [])
-        msg_txt = str(choices[0]["message"].get("content") or "{}") if choices else "{}"
+        msg_obj = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
+        msg_txt = _extract_message_text(msg_obj) or "{}"
         parsed = _extract_json_block(msg_txt)
         tc_list = parsed.get("tool_calls") or []
         last_summary = str(parsed.get("final_summary") or parsed.get("summary") or last_summary)
@@ -1764,8 +1806,12 @@ async def invoke_llm_with_tools(
             "tools": oa_tools,
             "tool_choice": "auto",
         }
+        _apply_provider_payload_tuning(payload, prof.provider, model)
         async with sem:
             r = await _pinned_request_with_retry(ep, "POST", rel_chat, headers=headers_oa, json_body=payload, timeout_s=45.0)
+            if r.status_code in (400, 422) and "chat_template_kwargs" in payload:
+                payload.pop("chat_template_kwargs", None)
+                r = await _pinned_request_with_retry(ep, "POST", rel_chat, headers=headers_oa, json_body=payload, timeout_s=45.0)
         if r.status_code in (400, 422):
             _CAPABILITY_DOWNGRADE[(prof.profile_id, model)] = "json_tool_dispatch"
             return await _run_json_tool_dispatch_loop(
@@ -1787,7 +1833,7 @@ async def invoke_llm_with_tools(
         r.raise_for_status()
         choices = r.json().get("choices", [])
         msg = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
-        last_txt = str(msg.get("content") or "").strip()
+        last_txt = _extract_message_text(msg)
         tool_calls = msg.get("tool_calls") or []
 
         if tool_calls and isinstance(tool_calls, list):

@@ -71,10 +71,10 @@ def compile_plan_som_svg(
             f'<rect x="{sx-46:.1f}" y="{sy-22:.1f}" width="92" height="44" rx="6" fill="#18181B" opacity="0.88"/>'
         )
         parts.append(
-            f'<text x="{sx:.1f}" y="{sy-2:.1f}" text-anchor="middle" font-family="sans-serif" font-size="16" font-weight="bold" fill="#FFFFFF">{html.escape(tag)}</text>'
+            f'<text x="{sx:.1f}" y="{sy-2:.1f}" text-anchor="middle" font-family="DejaVu Sans" font-size="16" font-weight="bold" fill="#FFFFFF">{html.escape(tag)}</text>'
         )
         parts.append(
-            f'<text x="{sx:.1f}" y="{sy+16:.1f}" text-anchor="middle" font-family="sans-serif" font-size="13" fill="#D4D4D8">{html.escape(sp.label[:12])}</text>'
+            f'<text x="{sx:.1f}" y="{sy+16:.1f}" text-anchor="middle" font-family="DejaVu Sans" font-size="13" fill="#D4D4D8">{html.escape(sp.label[:12])}</text>'
         )
 
     # Walls
@@ -112,10 +112,10 @@ def compile_plan_som_svg(
         parts.append(f'<circle cx="{tx(c[0]):.1f}" cy="{ty(c[1]):.1f}" r="10" fill="{color}" stroke="#FFFFFF" stroke-width="2"/>')
 
     # North arrow & 1m scale bar
-    parts.append('<text x="60" y="65" font-family="sans-serif" font-size="22" font-weight="bold" fill="#18181B">N ↑</text>')
+    parts.append('<text x="60" y="65" font-family="DejaVu Sans" font-size="22" font-weight="bold" fill="#18181B">N ↑</text>')
     bar_px = 1000.0 * scale
     parts.append(f'<line x1="60" y1="{size_px-50}" x2="{60+bar_px:.1f}" y2="{size_px-50}" stroke="#18181B" stroke-width="4"/>')
-    parts.append(f'<text x="60" y="{size_px-60}" font-family="sans-serif" font-size="16" fill="#18181B">1.0 m</text>')
+    parts.append(f'<text x="60" y="{size_px-60}" font-family="DejaVu Sans" font-size="16" fill="#18181B">1.0 m</text>')
     parts.append("</svg>")
     return "\n".join(parts), som_map
 

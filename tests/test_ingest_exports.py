@@ -34,15 +34,18 @@ from aec_geometry_worker import (
     export_elevation_and_section_svg,
     export_iso19650_dxf,
 )
+from aec_harness import render_plan_som_png
 from aec_ingest import (
     ingest_architectural_file,
     inspect_dxf_plan_preview,
     parse_plan_dxf_bundle,
     parse_plot_polygon_from_dxf_bytes,
 )
+from aec_ingest.unified_ingest import _infer_room_type
 from PIL import Image, ImageDraw
 from pypdf import PdfReader
 from reportlab.pdfgen import canvas as rl_canvas
+from shapely.geometry import Polygon
 
 
 def _build_two_storey_rich_bim() -> tuple[RealizedBIM, SiteSpec]:
@@ -403,3 +406,76 @@ def test_all_construction_ready_exports_and_frozen_worker(tmp_path: Path, monkey
     client_ifc.start()
     assert spawned_cmds[0] == [sys.executable, "--occt-worker"]
     assert spawned_cmds[1] == [sys.executable, "--ifc-worker"]
+
+
+@pytest.mark.asyncio
+async def test_som_rasterizer_glyphs_balcony_inference_and_compact_yflip_ingest(tmp_path: Path):
+    """Strict regression guard: SoM PNG renders bright glyphs inside dark badges, balcony/corridor type inference works, and compact <0.15 normalized rooms preserve scale + CAD Y-flip."""
+    bim, _site = _build_two_storey_rich_bim()
+    png_bytes, id_map = render_plan_som_png(bim, level_id="L0", size_px=1024)
+    assert len(id_map) == 4
+    arr = np.asarray(Image.open(io.BytesIO(png_bytes)).convert("RGB"))
+    # White badge text (#FFFFFF) must appear directly adjacent to dark badge pills (#0F172A);
+    # missing system font causes solid dark badges with zero white glyph pixels inside them.
+    dark = (arr[:, :, 0] < 35) & (arr[:, :, 1] < 45) & (arr[:, :, 2] < 70)
+    white = (arr[:, :, 0] > 220) & (arr[:, :, 1] > 220) & (arr[:, :, 2] > 220)
+    dilated_dark = np.zeros_like(dark)
+    for dy in range(-2, 3):
+        for dx in range(-2, 3):
+            ys = slice(max(0, dy), arr.shape[0] + min(0, dy))
+            xs = slice(max(0, dx), arr.shape[1] + min(0, dx))
+            yd = slice(max(0, -dy), arr.shape[0] + min(0, -dy))
+            xd = slice(max(0, -dx), arr.shape[1] + min(0, -dx))
+            dilated_dark[ys, xs] |= dark[yd, xd]
+    assert int((white & dilated_dark).sum()) >= 60, "SoM badge labels rendered without visible glyphs"
+
+    assert _infer_room_type('BALCONY 10\'-6" X 4\'-0"') == "balcony"
+    assert _infer_room_type('PASSAGE 4\'-0" WIDE') == "corridor"
+
+    ws = tmp_path / "som_ingest_ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    tiny_img = Image.new("RGB", (120, 100), (255, 255, 255))
+    buf = io.BytesIO()
+    tiny_img.save(buf, format="PNG")
+
+    def _compact_vision(_png: bytes, filename: str = "") -> dict:
+        return {
+            "input_type": "floorplan_2d",
+            "width_m": 12.0,
+            "depth_m": 10.0,
+            "num_floors": 1,
+            "rooms": [
+                {
+                    "space_id": "unit_balcony",
+                    "label": 'BALCONY 10\'-6" X 4\'-0"',
+                    "x_norm": 0.10,
+                    "y_norm": 0.10,
+                    "w_norm": 0.25,
+                    "h_norm": 0.10,
+                },
+                {
+                    "space_id": "unit_living",
+                    "label": "Living Room",
+                    "x_norm": 0.10,
+                    "y_norm": 0.55,
+                    "w_norm": 0.45,
+                    "h_norm": 0.35,
+                },
+            ],
+        }
+
+    out = await ingest_architectural_file(
+        filename="compact_yflip.png",
+        raw_bytes=buf.getvalue(),
+        workspace_dir=ws,
+        vision_analyst=_compact_vision,
+    )
+    assert out.ok is True
+    balc = out.bim.spaces["unit_balcony"]
+    liv = out.bim.spaces["unit_living"]
+    assert balc.room_type == "balcony"
+    bb_balc = Polygon(balc.polygon_mm).bounds
+    assert (bb_balc[3] - bb_balc[1]) <= 1150.0, f"Compact h_norm=0.10 unexpectedly clamped upward: {bb_balc}"
+    cy_balc = Polygon(balc.polygon_mm).centroid.y
+    cy_liv = Polygon(liv.polygon_mm).centroid.y
+    assert cy_balc > cy_liv, f"Top-down y_norm=0.10 was not flipped to higher CAD Y ({cy_balc} <= {cy_liv})"

@@ -23,6 +23,7 @@ from aec_agents.llm_gateway import (
     LLMProfileConfig,
     SSRFBlockedError,
     get_profile_api_key,
+    invoke_llm_json,
     invoke_llm_with_tools,
     profile_is_usable,
     validate_and_pin_url,
@@ -677,3 +678,83 @@ def test_validate_and_pin_url_lan_insecure_http_auth_policy():
             allow_insecure_http_auth=False,
             skip_dns=True,
         )
+
+
+@pytest.mark.asyncio
+async def test_nvidia_nim_vision_detection_thinking_strip_retry_and_reasoning_fallback(tmp_path: Path):
+    """NIM -vl/-omni vision discovery, chat_template_kwargs strip-retry on HTTP 400, and reasoning_content fallback."""
+    _CAPABILITY_DOWNGRADE.clear()
+    seen_posts: list[dict[str, Any]] = []
+
+    def _nim_handler(method: str, path: str, headers: dict[str, str], body: dict[str, Any]):
+        if method == "GET" and path == "/v1/models":
+            assert headers.get("authorization") == "Bearer nvapi-test-secret-001"
+            return (
+                200,
+                {
+                    "data": [
+                        {"id": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
+                        {"id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"},
+                        {"id": "nvidia/nemotron-3-ultra-550b-a55b"},
+                    ]
+                },
+                {},
+            )
+        if method == "POST" and path == "/v1/chat/completions":
+            seen_posts.append(body)
+            if len(seen_posts) == 1:
+                assert body.get("chat_template_kwargs") == {"enable_thinking": False}
+                return 400, {"error": {"message": "chat_template_kwargs unsupported"}}, {}
+            assert "chat_template_kwargs" not in body
+            return (
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "reasoning_content": json.dumps({"ok": True, "note": "from_reasoning_content"}),
+                            }
+                        }
+                    ]
+                },
+                {},
+            )
+        return 404, {"error": f"Unexpected NIM path {method} {path}"}, {}
+
+    with _ProtocolServer(_nim_handler) as srv:
+        ws = tmp_path / "nim_ws"
+        ws.mkdir(parents=True, exist_ok=True)
+        save_llm_profile(
+            ws,
+            profile_id="nvidia_nim",
+            provider="nvidia_nim",
+            display_name="NVIDIA NIM",
+            base_url=f"http://127.0.0.1:{srv.port}/v1",
+            model_id="nvidia/nemotron-3-ultra-550b-a55b",
+            vision_model_id="nvidia/nemotron-3.5-super-vl-120b-a12b",
+            api_key="nvapi-test-secret-001",
+            allow_lan=True,
+            allow_insecure_http_auth=True,
+        )
+        pr = await probe_and_discover_models(ws, "nvidia_nim")
+        assert pr.ok is True
+        caps = {d["model_id"]: d["supports_vision"] for d in pr.model_details}
+        assert caps["nvidia/nemotron-3.5-super-vl-120b-a12b"] is True
+        assert caps["nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"] is True
+        assert caps["nvidia/nemotron-3-ultra-550b-a55b"] is False
+
+        out = await invoke_llm_json(
+            ws,
+            system_prompt="Return strict JSON.",
+            user_prompt='Reply with {"ok": true, "note": "from_reasoning_content"}',
+            profile_id="nvidia_nim",
+            response_schema={
+                "type": "object",
+                "properties": {"ok": {"type": "boolean"}, "note": {"type": "string"}},
+                "required": ["ok", "note"],
+            },
+        )
+        assert out == {"ok": True, "note": "from_reasoning_content"}
+        assert len(seen_posts) == 2

@@ -14,7 +14,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from aec_core.ir.architectural_enricher import THEME_PRESETS, populate_interiors_and_shell
+from aec_core.ir.architectural_enricher import (
+    THEME_PRESETS,
+    ColumnSupportLookup,
+    populate_interiors_and_shell,
+)
 from aec_core.ir.arrangement_dcel import apply_wall_drag, repopulate_floor_architecture
 from aec_core.ir.scene_dag import InMemorySceneDAG
 from aec_core.ir.schema import (
@@ -1847,9 +1851,8 @@ def _run_deterministic_repairs(bim: RealizedBIM, site: SiteSpec) -> RealizedBIM:
     if any(e.code == "SLAB_BEAM_DEFLECTION_EXCEEDED" for e in rep_str2.errors) and cur.engineering_package:
         from aec_core.ir.schema import BeamSegment, ColumnNode
 
-        all_fl = sorted(lv.floor_index for lv in cur.levels.values()) or [0]
         z_bot = min((lv.z_base_mm for lv in cur.levels.values()), default=0)
-        z_top = max((lv.z_top_mm for lv in cur.levels.values()), default=3150)
+        support_lookup = ColumnSupportLookup(cur)
 
         # 1. Add clearance-safe support columns at unsupported beam junctions (>350mm from existing columns)
         seen_junc: list[tuple[int, int]] = []
@@ -1860,8 +1863,18 @@ def _run_deterministic_repairs(bim: RealizedBIM, site: SiteSpec) -> RealizedBIM:
                 if any(math.hypot(jx - c.x_mm, jy - c.y_mm) <= 350.0 for c in cur.columns.values()):
                     continue
                 seen_junc.append((jx, jy))
+                max_junc_fl = max(
+                    (
+                        ob.floor_index
+                        for ob in cur.engineering_package.beams
+                        if (abs(ob.x1_mm - jx) < 150 and abs(ob.y1_mm - jy) < 150)
+                        or (abs(ob.x2_mm - jx) < 150 and abs(ob.y2_mm - jy) < 150)
+                    ),
+                    default=bm.floor_index,
+                )
                 for dx_off, dy_off in ((0, 0), (300, 0), (-300, 0), (0, 300), (0, -300), (600, 0), (-600, 0), (0, 600), (0, -600)):
                     cx, cy = jx + dx_off, jy + dy_off
+                    col_z_max, col_floors = support_lookup.span_for(cx, cy, min_floor_index=max_junc_fl)
                     j_cid = f"col_junc_{len(cur.columns) + 1}"
                     cur.columns[j_cid] = ColumnNode(
                         col_id=j_cid,
@@ -1871,8 +1884,8 @@ def _run_deterministic_repairs(bim: RealizedBIM, site: SiteSpec) -> RealizedBIM:
                         width_mm=300,
                         depth_mm=300,
                         z_min_mm=z_bot,
-                        z_max_mm=z_top,
-                        floors=all_fl,
+                        z_max_mm=col_z_max,
+                        floors=col_floors,
                     )
                     if not any(e.blocking and e.element_id == j_cid for e in verify_clearance_raycast(cur).errors):
                         break
@@ -1902,10 +1915,24 @@ def _run_deterministic_repairs(bim: RealizedBIM, site: SiteSpec) -> RealizedBIM:
                     continue
                 seen_lines.append(line_key)
 
+                same_line_max_fl = bm.floor_index
+                for orig_bm in cur.engineering_package.beams:
+                    oa, ob = (orig_bm.x1_mm, orig_bm.y1_mm), (orig_bm.x2_mm, orig_bm.y2_mm)
+                    if oa > ob:
+                        oa, ob = ob, oa
+                    if (
+                        abs(oa[0] - p_a[0]) < 150
+                        and abs(oa[1] - p_a[1]) < 150
+                        and abs(ob[0] - p_b[0]) < 150
+                        and abs(ob[1] - p_b[1]) < 150
+                    ):
+                        same_line_max_fl = max(same_line_max_fl, orig_bm.floor_index)
+
                 chosen_pt: tuple[int, int] | None = None
                 for frac in (0.5, 0.4, 0.6, 0.3, 0.7):
                     mx = round(p_a[0] + (p_b[0] - p_a[0]) * frac)
                     my = round(p_a[1] + (p_b[1] - p_a[1]) * frac)
+                    col_z_max, col_floors = support_lookup.span_for(mx, my, min_floor_index=same_line_max_fl)
                     test_cid = f"col_mid_{len(cur.columns) + 1}"
                     cur.columns[test_cid] = ColumnNode(
                         col_id=test_cid,
@@ -1915,8 +1942,8 @@ def _run_deterministic_repairs(bim: RealizedBIM, site: SiteSpec) -> RealizedBIM:
                         width_mm=300,
                         depth_mm=300,
                         z_min_mm=z_bot,
-                        z_max_mm=z_top,
-                        floors=all_fl,
+                        z_max_mm=col_z_max,
+                        floors=col_floors,
                     )
                     if not any(e.blocking and e.element_id == test_cid for e in verify_clearance_raycast(cur).errors):
                         chosen_pt = (mx, my)
@@ -2415,7 +2442,11 @@ class StudioCrew:
                 legacy_actions = list(llm_out.get("actions") or [])
                 if executed_tools or session_state["mutated"] or legacy_actions:
                     mode = f"llm_hybrid ({llm_out.get('mode', 'tools')})"
-                    reply = str(llm_out.get("summary") or "Applied AI architectural plan.")
+                    raw_summary = str(llm_out.get("summary") or "").strip()
+                    if not raw_summary or raw_summary.startswith("Executed "):
+                        tool_names = ", ".join(str(tc.get("name", "")) for tc in executed_tools if tc.get("name"))
+                        raw_summary = f"Applied architectural workflow via {prof.model_id} ({tool_names or 'tool actions'})."  # type: ignore[union-attr]
+                    reply = raw_summary
                     actions = legacy_actions
                     await _record(
                         "spatial_architect",

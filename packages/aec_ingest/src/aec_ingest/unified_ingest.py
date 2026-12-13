@@ -8,6 +8,7 @@ import inspect
 import io
 import itertools
 import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -82,6 +83,14 @@ def _infer_room_type(name: str, area_sqm: float = 12.0) -> str:
     n = name.lower()
     if any(k in n for k in ("ots", "court", "atrium", "patio")):
         return "ots"
+    if any(k in n for k in ("balcon", "veranda", "terrace", "sitout", "deck")):
+        return "balcony"
+    if any(k in n for k in ("passage", "corridor", "hallway")):
+        return "corridor"
+    if "stair" in n:
+        return "staircase"
+    if any(k in n for k in ("duct", "shaft", "utility", "store", "laundry")):
+        return "utility"
     if any(k in n for k in ("kit", "pantry")):
         return "kitchen"
     if any(k in n for k in ("bath", "wc", "toilet", "wash", "restroom")):
@@ -100,7 +109,7 @@ def _infer_room_type(name: str, area_sqm: float = 12.0) -> str:
         return "conference"
     if any(k in n for k in ("off", "work", "studio")):
         return "office"
-    if any(k in n for k in ("stair", "lobby", "foyer")):
+    if any(k in n for k in ("lobby", "foyer")):
         return "foyer"
     if area_sqm <= 5.2:
         return "bathroom"
@@ -250,8 +259,8 @@ def _extract_true_cv_plan_from_image(
         theme_id, extracted_theme = _extract_foreground_palette_and_theme(im_raw)
         w0, h0 = im_raw.size
         aspect = w0 / max(1.0, float(h0))
-        target_w = 240
-        target_h = max(120, min(320, round(target_w / max(0.35, min(2.8, aspect)))))
+        target_w = 480
+        target_h = max(180, min(640, round(target_w / max(0.35, min(2.8, aspect)))))
         im_gray = im_raw.convert("L").resize((target_w, target_h))
         rgb = np.asarray(im_raw.convert("RGB").resize((target_w, target_h)), dtype=np.float32)
 
@@ -323,12 +332,34 @@ def _extract_true_cv_plan_from_image(
 
     total_px = target_w * target_h
     interior_comps: list[tuple[int, int]] = []
+    min_comp_px = max(48, int(total_px * 0.0028))
     for cid in range(1, n_comp + 1):
         if cid in border_labels:
             continue
         px_count = int(np.sum(labeled == cid))
-        if px_count >= max(36, int(total_px * 0.012)):
+        if px_count >= min_comp_px:
             interior_comps.append((cid, px_count))
+
+    if len(interior_comps) < 2 and white_paper_frac >= 0.40 and ortho_edge_frac >= 0.45:
+        bridged = (
+            ndi.binary_closing(wall_mask, structure=np.ones((1, 9), dtype=bool))
+            | ndi.binary_closing(wall_mask, structure=np.ones((9, 1), dtype=bool))
+        )
+        bridged = ndi.binary_dilation(bridged, structure=struct, iterations=1)
+        labeled_b, n_comp_b = ndi.label(~bridged)
+        bl_b = set(np.unique(labeled_b[0, :]).tolist())
+        bl_b.update(np.unique(labeled_b[-1, :]).tolist())
+        bl_b.update(np.unique(labeled_b[:, 0]).tolist())
+        bl_b.update(np.unique(labeled_b[:, -1]).tolist())
+        bl_b.discard(0)
+        comps_b = [
+            (cid, int(np.sum(labeled_b == cid)))
+            for cid in range(1, n_comp_b + 1)
+            if cid not in bl_b and int(np.sum(labeled_b == cid)) >= min_comp_px
+        ]
+        if len(comps_b) > len(interior_comps):
+            labeled, interior_comps = labeled_b, comps_b
+
     interior_comps.sort(key=lambda t: t[1], reverse=True)
 
     # Check photographic sky+lawn signature vs multi-room orthogonal 2D floorplan
@@ -411,7 +442,7 @@ def _extract_true_cv_plan_from_image(
             warns.append(f"Extracted {len(specs)} true geometric polygon room(s) via morphological contour tracing.")
         return specs, source_kind, theme_id, None, warns
 
-    if color_std > 12.0 or lum_std > 18.0:
+    if white_paper_frac < 0.42 and (color_std > 12.0 or lum_std > 18.0):
         source_kind = "exterior_photo" if color_std > 16.0 else "interior_reference"
         warns.append(
             f"Detected photographic reference ({source_kind}, no closed 2D plan lines); extracted foreground palette ('{theme_id}', wall={extracted_theme.exterior_wall_color}, accent={extracted_theme.accent_cladding_color})."
@@ -446,6 +477,7 @@ def _extract_vector_pdf_page(
     width_m: float,
     depth_m: float,
     floor_index: int,
+    auto_scale: bool = False,
 ) -> list[dict[str, Any]]:
     """Extract enclosed architectural polygons and room text labels from a vector PDF page via pypdfium2."""
     import pypdfium2.raw as pdf_raw
@@ -491,39 +523,110 @@ def _extract_vector_pdf_page(
     all_x = [p[0] for seg in raw_lines for p in seg]
     all_y = [p[1] for seg in raw_lines for p in seg]
     min_x, max_x = min(all_x), max(all_x)
-    min_y = min(all_y)
+    min_y, max_y = min(all_y), max(all_y)
     span_x = max(1.0, max_x - min_x)
+    span_y = max(1.0, max_y - min_y)
+
+    # Filter out outer titleblock/sheet border lines spanning >= 92% of page bounds
+    filtered_lines = []
+    for a, b in raw_lines:
+        seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
+        if seg_len <= 2.0:
+            continue
+        dx_s, dy_s = abs(b[0] - a[0]), abs(b[1] - a[1])
+        is_sheet_frame = (
+            (dx_s >= 0.92 * span_x and (a[1] <= min_y + 0.03 * span_y or a[1] >= max_y - 0.03 * span_y))
+            or (dy_s >= 0.92 * span_y and (a[0] <= min_x + 0.03 * span_x or a[0] >= max_x - 0.03 * span_x))
+        )
+        if not is_sheet_frame:
+            filtered_lines.append((a, b))
+    if len(filtered_lines) < 4:
+        filtered_lines = [(a, b) for a, b in raw_lines if math.hypot(b[0] - a[0], b[1] - a[1]) > 2.0]
+
+    # Auto-infer imperial building width from matched room dimension text when scale is uncalibrated
+    fx_x = [p[0] for seg in filtered_lines for p in seg] or all_x
+    fy_y = [p[1] for seg in filtered_lines for p in seg] or all_y
+    f_min_x, f_max_x = min(fx_x), max(fx_x)
+    f_min_y = min(fy_y)
+    f_span_x = max(1.0, f_max_x - f_min_x)
 
     w_mm = max(6000.0, width_m * 1000.0)
-    scale = w_mm / span_x
+    scale = w_mm / f_span_x
+
+    if auto_scale and text_labels:
+        _dim_re = re.compile(r"(\d+)['′]\s*-?\s*(\d+)?[\"″]?\s*[xX×]\s*(\d+)['′]\s*-?\s*(\d+)?[\"″]?")
+        pt_lines = [LineString([a, b]) for a, b in filtered_lines]
+        with contextlib.suppress(Exception):
+            pt_polys = [p for p in polygonize(unary_union(pt_lines)) if p.area >= 400.0]
+            scale_ests: list[float] = []
+            for p_pt in pt_polys:
+                if any(q.area < p_pt.area * 0.78 and p_pt.contains(q.representative_point()) for q in pt_polys if q is not p_pt):
+                    continue
+                for lx, ly, ltxt in text_labels:
+                    m_dim = _dim_re.search(ltxt)
+                    if m_dim and p_pt.contains(Point(lx, ly)):
+                        rw_ft = int(m_dim.group(1)) + int(m_dim.group(2) or 0) / 12.0
+                        rd_ft = int(m_dim.group(3)) + int(m_dim.group(4) or 0) / 12.0
+                        area_mm2 = rw_ft * rd_ft * (304.8 ** 2)
+                        s_est = math.sqrt(area_mm2 / p_pt.area)
+                        if 5.0 <= (f_span_x * s_est) / 1000.0 <= 120.0:
+                            scale_ests.append(s_est)
+                        break
+            if scale_ests:
+                scale_ests.sort()
+                scale = scale_ests[len(scale_ests) // 2]
+                w_mm = max(6000.0, f_span_x * scale)
 
     scaled_lines = [
-        LineString([((a[0] - min_x) * scale, (a[1] - min_y) * scale), ((b[0] - min_x) * scale, (b[1] - min_y) * scale)])
-        for a, b in raw_lines
-        if math.hypot(b[0] - a[0], b[1] - a[1]) > 2.0
+        LineString([((a[0] - f_min_x) * scale, (a[1] - f_min_y) * scale), ((b[0] - f_min_x) * scale, (b[1] - f_min_y) * scale)])
+        for a, b in filtered_lines
     ]
     noded_lines = unary_union(scaled_lines)
-    cycles = [p for p in polygonize(noded_lines) if p.area >= 1_200_000.0]
-    if len(cycles) < 2:
+    raw_cycles = [p for p in polygonize(noded_lines) if p.area >= 1_200_000.0]
+    if len(raw_cycles) < 2:
         return []
 
-    # Drop overall outer bounding polygon if it strictly wraps inner rooms
+    # Reject thin double-wall cavity slivers (half-width <= 350mm), keeping real rooms, passages & balconies
+    non_sliver = [p for p in raw_cycles if not p.buffer(-350.0).is_empty]
+    cycles = non_sliver if len(non_sliver) >= 2 else raw_cycles
+
+    # Drop outer container wrappers that strictly enclose 2+ inner rooms
     max_area = max(p.area for p in cycles)
-    inner_cycles = [p for p in cycles if p.area < max_area * 0.92]
-    chosen = inner_cycles if len(inner_cycles) >= 2 else cycles
+    non_wrappers: list[Polygon] = []
+    for p in cycles:
+        if p.area >= max_area * 0.92 and len(cycles) >= 3:
+            continue
+        inner_count = sum(
+            1 for q in cycles if q is not p and q.area < p.area * 0.78 and p.contains(q.representative_point())
+        )
+        if inner_count >= 2:
+            continue
+        non_wrappers.append(p)
+    chosen = non_wrappers if len(non_wrappers) >= 2 else cycles
+    chosen.sort(key=lambda p: (round(p.bounds[1] / 2500.0), round(p.bounds[0] / 2500.0), -p.area))
+
+    def _pick_best_label(poly: Polygon, idx: int) -> str:
+        cands: list[str] = []
+        for lx, ly, ltxt in text_labels:
+            pt_mm = Point((lx - f_min_x) * scale, (ly - f_min_y) * scale)
+            if poly.contains(pt_mm):
+                cands.append(ltxt)
+        room_kw = ("living", "bed", "master", "kitchen", "toilet", "bath", "balcon", "passage", "stair", "study", "dining", "hall", "ots", "foyer")
+        for c in cands:
+            if any(k in c.lower() for k in room_kw):
+                return c
+        for c in cands:
+            if "fridge" not in c.lower() and any(ch.isalpha() for ch in c):
+                return c
+        return f"PDF Room {idx + 1}"
 
     specs: list[dict[str, Any]] = []
-    for idx, poly in enumerate(chosen[:16]):
+    for idx, poly in enumerate(chosen[:40]):
         coords = [(round(px / 50.0) * 50, round(py / 50.0) * 50) for px, py in list(poly.exterior.coords)[:-1]]
         if len(coords) < 3:
             continue
         area_s = round(poly.area / 1_000_000.0, 2)
-        lbl = f"PDF Room {idx + 1}"
-        for lx, ly, ltxt in text_labels:
-            pt_mm = Point((lx - min_x) * scale, (ly - min_y) * scale)
-            if poly.contains(pt_mm):
-                lbl = ltxt
-                break
+        lbl = _pick_best_label(poly, idx)
         specs.append({
             "space_id": f"pdf_f{floor_index}_room_{idx + 1}",
             "label": lbl,
@@ -555,15 +658,22 @@ def _compile_normalized_rooms(
             spec = dict(r)
             spec.setdefault("space_id", f"room_f{f_idx}_{i + 1}")
         else:
-            x0 = round(max(0.0, float(r.get("x_norm", 0.0))) * w_mm)
-            y0 = round(max(0.0, float(r.get("y_norm", 0.0))) * d_mm)
-            rw = max(1800, round(max(0.15, float(r.get("w_norm", 0.4))) * w_mm))
-            rh = max(1800, round(max(0.15, float(r.get("h_norm", 0.4))) * d_mm))
+            x_n = max(0.0, min(0.98, float(r.get("x_norm", 0.0))))
+            y_n = max(0.0, min(0.98, float(r.get("y_norm", 0.0))))
+            w_n = max(0.02, min(1.0 - x_n, float(r.get("w_norm", 0.25))))
+            h_n = max(0.02, min(1.0 - y_n, float(r.get("h_norm", 0.25))))
+            x0 = round(x_n * w_mm / 50.0) * 50
+            # Flip image top-down y_norm into CAD bottom-up (+Y north) coordinates
+            y0 = max(0, round((1.0 - y_n - h_n) * d_mm / 50.0) * 50)
+            rw = max(1000, round(w_n * w_mm / 50.0) * 50)
+            rh = max(1000, round(h_n * d_mm / 50.0) * 50)
             sid = sanitize_untrusted_label(str(r.get("space_id") or f"room_f{f_idx}_{i + 1}")) or f"room_{i+1}"
+            rt_raw = str(r.get("room_type") or "").strip().lower()
+            rt_norm = rt_raw if rt_raw in {"living", "bedroom", "master_bedroom", "kitchen", "bathroom", "balcony", "corridor", "staircase", "utility", "dining", "study", "foyer", "ots", "office", "cafe", "conference"} else _infer_room_type(str(r.get("label") or rt_raw or sid))
             spec = {
                 "space_id": sid,
                 "label": sanitize_untrusted_label(str(r.get("label") or sid.title())) or sid,
-                "room_type": str(r.get("room_type") or "living"),
+                "room_type": rt_norm,
                 "floor_index": f_idx,
                 "polygon_mm": [(x0, y0), (x0 + rw, y0), (x0 + rw, y0 + rh), (x0, y0 + rh)],
             }
@@ -789,17 +899,100 @@ async def ingest_architectural_file(
             all_pdf_rooms: list[dict[str, Any]] = []
             theme_id = "warm_modern"
             vector_pages = 0
+            resolved_vis = resolve_target_for_role(workspace_dir, "vision_analyst")
+            store_pdf = load_llm_settings(workspace_dir)
+            prof_pdf = resolved_vis[0] if resolved_vis else store_pdf.profiles.get(store_pdf.active_profile_id)
+            has_vlm_pdf = (vision_analyst is not None) or profile_is_usable(prof_pdf, workspace_dir)
+
             for fl_i, p_idx in enumerate(pages_sel):
                 page = pdf_doc[p_idx]
-                vec_rooms = _extract_vector_pdf_page(page, width_m=width_m, depth_m=depth_m, floor_index=fl_i)
-                if vec_rooms:
-                    all_pdf_rooms.extend(vec_rooms)
-                    vector_pages += 1
-                else:
+                vec_rooms = _extract_vector_pdf_page(
+                    page,
+                    width_m=width_m,
+                    depth_m=depth_m,
+                    floor_index=fl_i,
+                    auto_scale=not scale_ok,
+                )
+                max_vec_area_sqm = (
+                    max((Polygon(r["polygon_mm"]).area / 1_000_000.0 for r in vec_rooms if r.get("polygon_mm")), default=0.0)
+                    if vec_rooms
+                    else 0.0
+                )
+                ocr_txt = ""
+                with contextlib.suppress(Exception):
+                    ocr_txt = page.get_textpage().get_text_bounded()[:2200]
+                ocr_room_mentions = len(
+                    re.findall(r"\b(?:bedroom|kitchen|living|toilet|bath|balcony|passage|dining|study|stair)\b", ocr_txt, re.IGNORECASE)
+                )
+
+                pg_png: bytes | None = None
+                needs_vlm_fusion = (
+                    not vec_rooms
+                    or (
+                        has_vlm_pdf
+                        and (
+                            len(vec_rooms) < 4
+                            or max_vec_area_sqm > 90.0
+                            or ocr_room_mentions >= max(8, len(vec_rooms) + 4)
+                        )
+                    )
+                )
+                if needs_vlm_fusion:
                     pil_page = page.render(scale=2.5).to_pil()
                     pbuf = io.BytesIO()
                     pil_page.save(pbuf, format="PNG")
                     pg_png = pbuf.getvalue()
+
+                vlm_rooms: list[dict[str, Any]] = []
+                if pg_png is not None and has_vlm_pdf:
+                    try:
+                        if vision_analyst is not None:
+                            vout = vision_analyst(pg_png, filename=f"{filename}#p{p_idx + 1}")
+                            if inspect.isawaitable(vout):
+                                vout = await vout
+                        else:
+                            ocr_note = f"\nPDF embedded OCR text for exact labels & dimensions:\n{ocr_txt}" if ocr_txt else ""
+                            vout = await invoke_llm_json(
+                                workspace_dir,
+                                system_prompt=VISION_FLOORPLAN_PROMPT,
+                                user_prompt=(
+                                    f"Reverse-engineer architectural rooms/zones, stairs, balconies, bathrooms & scale from PDF page {p_idx + 1} of '{filename}'.{ocr_note}"
+                                ),
+                                image_b64=base64.b64encode(pg_png).decode("ascii"),
+                                role_id="vision_analyst",
+                            )
+                        if isinstance(vout, dict) and isinstance(vout.get("rooms"), list) and len(vout["rooms"]) >= 2:
+                            vlm_rooms = [
+                                {
+                                    **dict(rm),
+                                    "floor_index": fl_i,
+                                    "room_type": _infer_room_type(f"{rm.get('room_type', '')} {rm.get('label', '')}"),
+                                }
+                                for rm in vout["rooms"]
+                                if isinstance(rm, dict)
+                            ]
+                            if fl_i == 0:
+                                with contextlib.suppress(Exception):
+                                    w_est = float(vout.get("width_m") or 0)
+                                    d_est = float(vout.get("depth_m") or 0)
+                                    if reference_width_m is None and 6.0 <= w_est <= 120.0:
+                                        width_m = w_est
+                                    if 5.0 <= d_est <= 120.0:
+                                        depth_m = d_est
+                                    scale_ok = scale_ok or (6.0 <= w_est <= 120.0)
+                            tid_v = str(vout.get("theme_id", theme_id))
+                            if tid_v in THEME_PRESETS:
+                                theme_id = tid_v
+                    except Exception as exc:  # noqa: BLE001
+                        warns.append(f"PDF VLM fallback ({exc})")
+
+                if vlm_rooms and (not vec_rooms or max_vec_area_sqm > 90.0 or len(vlm_rooms) > len(vec_rooms)):
+                    all_pdf_rooms.extend(vlm_rooms)
+                    warns.append(f"Extracted {len(vlm_rooms)} semantic rooms from PDF page {p_idx + 1} via Vision + OCR fusion.")
+                elif vec_rooms:
+                    all_pdf_rooms.extend(vec_rooms)
+                    vector_pages += 1
+                elif pg_png is not None:
                     pg_rooms, _pg_kind, pg_theme, _pg_ext_theme, pg_warns = _extract_true_cv_plan_from_image(
                         pg_png, width_m=width_m, depth_m=depth_m, floor_index_override=fl_i
                     )
@@ -874,8 +1067,12 @@ async def ingest_architectural_file(
                         role_id="vision_analyst",
                     )
                     rooms = list(vout.get("rooms", []))
-                    width_m = float(reference_width_m or vout.get("width_m", width_m))
-                    depth_m = float(vout.get("depth_m", depth_m))
+                    w_est = float(vout.get("width_m") or width_m)
+                    if reference_width_m is None and 6.0 <= w_est <= 120.0:
+                        width_m = w_est
+                    d_est = float(vout.get("depth_m") or 0)
+                    if 5.0 <= d_est <= 120.0:
+                        depth_m = d_est
                     num_floors = max(1, int(vout.get("num_floors", 1)))
                     tid_v = str(vout.get("theme_id", "warm_modern"))
                     if tid_v in THEME_PRESETS:

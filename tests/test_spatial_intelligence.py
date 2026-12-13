@@ -5,21 +5,28 @@ import math
 
 import pytest
 from aec_core.ir import (
+    ArchitecturalTheme,
     IntentGraph,
     LevelBand,
+    RealizedBIM,
     RoomIntent,
     SiteSpec,
 )
-from aec_core.ir.architectural_enricher import compute_stair_geometry
+from aec_core.ir.architectural_enricher import (
+    compute_stair_geometry,
+    populate_interiors_and_shell,
+)
 from aec_core.ir.arrangement_dcel import (
     RevisionConflictError,
     apply_wall_drag,
+    compile_arrangement_level,
     discretize_wall_curve,
     repopulate_floor_architecture,
     verify_level_connectivity,
 )
 from aec_core.ir.blocks_registry import FURNITURE_BLOCKS
 from aec_core.ir.schema import CustomBylawParams, SetbackOverride
+from aec_core.ir.semantic_registry import SemanticSlugRegistry
 from aec_core.packs_loader import NBCRules
 from aec_core.solver import (
     ZoningInfeasibleError,
@@ -482,3 +489,64 @@ def test_15x12_5m_tight_bay_specialty_cafe_packing_and_connectivity():
 
     assert any(sp.floor_index == 0 and sp.room_type == "cafe" for sp in bim.spaces.values())
     assert verify_clearance_raycast(bim).passed is True
+
+
+def test_g2_staircase_tower_columns_stop_at_lower_roof_no_sky_protrusion():
+    """Columns outside an upper setback / staircase headroom footprint must stop at the highest supporting slab roof."""
+    reg = SemanticSlugRegistry()
+    l0 = LevelBand(level_id="L0", label="Ground Floor", floor_index=0, z_base_mm=0, z_top_mm=3150)
+    l1 = LevelBand(level_id="L1", label="First Floor", floor_index=1, z_base_mm=3150, z_top_mm=6300)
+    l2 = LevelBand(level_id="L2", label="Second Floor Mumty", floor_index=2, z_base_mm=6300, z_top_mm=9450)
+
+    sp0, v0, w0, op0 = compile_arrangement_level(
+        level=l0,
+        space_specs=[
+            {"space_id": "living", "label": "Living", "room_type": "living", "polygon_mm": [(0, 0), (5000, 0), (5000, 8000), (0, 8000)]},
+            {"space_id": "bed1", "label": "Bedroom", "room_type": "bedroom", "polygon_mm": [(5000, 0), (9000, 0), (9000, 5000), (5000, 5000)]},
+            {"space_id": "stair_l0", "label": "Stair", "room_type": "staircase", "polygon_mm": [(5000, 5000), (9000, 5000), (9000, 8000), (5000, 8000)]},
+        ],
+        door_pairs=[("living", "bed1", "room_door"), ("living", "stair_l0", "room_door")],
+        registry=reg,
+    )
+    sp1, v1, w1, op1 = compile_arrangement_level(
+        level=l1,
+        space_specs=[
+            {"space_id": "lounge", "label": "Lounge", "room_type": "living", "polygon_mm": [(0, 0), (5000, 0), (5000, 8000), (0, 8000)]},
+            {"space_id": "bed2", "label": "Bed 2", "room_type": "bedroom", "polygon_mm": [(5000, 0), (9000, 0), (9000, 5000), (5000, 5000)]},
+            {"space_id": "stair_l1", "label": "Stair L1", "room_type": "staircase", "polygon_mm": [(5000, 5000), (9000, 5000), (9000, 8000), (5000, 8000)]},
+        ],
+        door_pairs=[("lounge", "bed2", "room_door"), ("lounge", "stair_l1", "room_door")],
+        registry=reg,
+    )
+    sp2, v2, w2, op2 = compile_arrangement_level(
+        level=l2,
+        space_specs=[
+            {"space_id": "stair_l2", "label": "Stair Headroom", "room_type": "staircase", "polygon_mm": [(5000, 5000), (9000, 5000), (9000, 8000), (5000, 8000)]},
+        ],
+        door_pairs=[],
+        registry=reg,
+    )
+
+    site = SiteSpec(
+        plot_polygon_mm=[(-2000, -2000), (11000, -2000), (11000, 10000), (-2000, 10000)],
+        num_floors=3,
+    )
+    bim = RealizedBIM(
+        levels={"L0": l0, "L1": l1, "L2": l2},
+        spaces={**sp0, **sp1, **sp2},
+        vertices={"L0": v0, "L1": v1, "L2": v2},
+        walls={**w0, **w1, **w2},
+        openings={**op0, **op1, **op2},
+        theme=ArchitecturalTheme(theme_id="warm_modern", style_name="Warm Modern"),
+    )
+    bim = populate_interiors_and_shell(bim, site, stair_kind="dog_legged")
+
+    l2_footprint = Polygon(sp2["stair_l2"].polygon_mm).buffer(320.0)
+    outer_cols = [c for c in bim.columns.values() if not l2_footprint.intersects(Point(c.x_mm, c.y_mm))]
+    tower_cols = [c for c in bim.columns.values() if l2_footprint.intersects(Point(c.x_mm, c.y_mm))]
+    assert outer_cols, "Expected perimeter columns outside the L2 staircase tower"
+    assert tower_cols, "Expected columns supporting the L2 staircase tower"
+    assert all(c.z_max_mm < l2.z_top_mm and 2 not in c.floors for c in outer_cols), (
+        f"Outer columns protruded to L2 height: {[(c.col_id, c.z_max_mm, c.floors) for c in outer_cols]}"
+    )
+    assert any(c.z_max_mm == l2.z_top_mm and 2 in c.floors for c in tower_cols)
